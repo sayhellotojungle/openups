@@ -2,6 +2,10 @@
 #include <Arduino.h>
 #include <tusb.h> 
 #include "debug.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+static portMUX_TYPE s_battery_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 
 
 const uint8_t UPS_HID_Service::ups_hid_report_descriptor[] = {
@@ -82,8 +86,11 @@ const uint8_t UPS_HID_Service::ups_hid_report_descriptor[] = {
     0x95, 0x01, //     REPORT_COUNT (1)
     0x15, 0x00, //     LOGICAL_MINIMUM (0)
     0x27, 0xFF, 0xFF, 0x00, 0x00, //     LOGICAL_MAXIMUM (65535)
-    0x67, 0x21, 0xD1, 0xF0, 0x00, //     UNIT (Centivolts)
-    0x55, 0x05, //     UNIT_EXPONENT (5) 这是巨坑 
+    0x67, 0x21, 0xD1, 0xF0, 0x00, //     UNIT (经验值，见下方说明)
+    0x55, 0x05, //     UNIT_EXPONENT (5)
+    // 注意：上面 UNIT 字节 + UNIT_EXPONENT(5) 是经验组合——按标准 HID Unit 编码解读
+    // 与"厘伏"并不自洽，但实测（Windows/UPS 监控，见提交 a26003e）电压显示正确。
+    // 报告值 = mV/10（厘伏）。改动这两行必须在主机端回归验证电压显示，勿按"规范"直接改 0。
     0x81, 0xA3, //     INPUT (Constant, Variable, Absolute, No Wrap, Linear, No Preferred, No Null Position, Bitfield)
     0x09, 0x40, //     USAGE (ConfigVoltage)
     0xB1, 0x23, //     FEATURE (Constant, Variable, Absolute, No Wrap, Linear, No Preferred, No Null Position, Nonvolatile, Bitfield)
@@ -273,9 +280,11 @@ void UPS_HID_Service::end() {
 // =============================================================================
 
 void UPS_HID_Service::setBatteryConfig(uint8_t series_count, uint16_t nominal_voltage_mV, uint32_t design_capacity_mAh) {
+    portENTER_CRITICAL(&s_battery_cfg_mux);
     battery_series_count = series_count;
     battery_nominal_voltage = nominal_voltage_mV;
     battery_design_capacity = design_capacity_mAh;
+    portEXIT_CRITICAL(&s_battery_cfg_mux);
     
     DBG.printf("[HID] Battery config updated: %dS, %dmV, %dmAh\n", 
                   series_count, nominal_voltage_mV, design_capacity_mAh);
@@ -284,12 +293,13 @@ void UPS_HID_Service::setBatteryConfig(uint8_t series_count, uint16_t nominal_vo
 void UPS_HID_Service::setCapacityMode(uint8_t mode) {
     if (mode > 2) {
         DBG.printf("[HID] Invalid capacity mode: %d, using default (mWh)\n", mode);
-        capacity_mode = 1;
-    } else {
-        capacity_mode = mode;
+        mode = 1;
     }
+    portENTER_CRITICAL(&s_battery_cfg_mux);
+    capacity_mode = mode;
     // 立即更新静态 featureReport，确保主机获取到最新值
-    featureReport.capacity_mode = capacity_mode;
+    featureReport.capacity_mode = mode;
+    portEXIT_CRITICAL(&s_battery_cfg_mux);
     DBG.printf("[HID] CapacityMode set to: %d (0=mAh, 1=mWh, 2=%%)\n", capacity_mode);
     DBG.printf("[HID] featureReport.capacity_mode = %d\n", featureReport.capacity_mode);
 }
@@ -459,12 +469,23 @@ void UPS_HID_Service::_onSetFeature(uint8_t report_id, uint8_t const* buffer, ui
 }
 
 void UPS_HID_Service::fillFeatureData(const System_Global_State& gs, float soh_override) {
+    uint8_t series_count = 0;
+    uint16_t nominal_voltage = 0;
+    uint32_t design_capacity = 0;
+    uint8_t mode = 0;
+    portENTER_CRITICAL(&s_battery_cfg_mux);
+    series_count = battery_series_count;
+    nominal_voltage = battery_nominal_voltage;
+    design_capacity = battery_design_capacity;
+    mode = capacity_mode;
+    portEXIT_CRITICAL(&s_battery_cfg_mux);
+
     // 固定属性
-    featureReport.capacity_mode = capacity_mode;
+    featureReport.capacity_mode = mode;
     featureReport.rechargable = 1;  // 可充电电池
     
     // 配置电压（串数 × 标称电压）
-    featureReport.config_voltage = battery_series_count * battery_nominal_voltage;
+    featureReport.config_voltage = (uint16_t)((uint32_t)series_count * nominal_voltage);
     
     // 容量粒度（默认 1%）
     featureReport.capacity_granularity1 = 1;
@@ -479,21 +500,21 @@ void UPS_HID_Service::fillFeatureData(const System_Global_State& gs, float soh_o
     }
     
     // 根据容量模式计算容量相关字段
-    if (capacity_mode == 0) {
+    if (mode == 0) {
         // mAh 模式：直接使用毫安时数据
-        featureReport.design_capacity = (uint32_t)battery_design_capacity;
-        featureReport.full_charge_capacity = (uint32_t)((float)battery_design_capacity * effective_soh / 100.0f);
-        featureReport.warning_capacity_limit = (uint32_t)((float)battery_design_capacity * 1 / 100.0f);  // 1% 警告阈值
-        featureReport.remaining_capacity_limit = (uint32_t)((float)battery_design_capacity * 5 / 100.0f);  // 5% 最低阈值
+        featureReport.design_capacity = design_capacity;
+        featureReport.full_charge_capacity = (uint32_t)((float)design_capacity * effective_soh / 100.0f);
+        featureReport.warning_capacity_limit = (uint32_t)((float)design_capacity * 1 / 100.0f);  // 1% 警告阈值
+        featureReport.remaining_capacity_limit = (uint32_t)((float)design_capacity * 5 / 100.0f);  // 5% 最低阈值
         featureReport.remaining_capacity = (uint32_t)gs.bms.capacity_remaining;
         
-    } else if (capacity_mode == 1) {
+    } else if (mode == 1) {
         // mWh 模式：毫安时 × 电池组总电压 (V)
-        float pack_voltage_V = (float)(battery_series_count * battery_nominal_voltage) / 1000.0f;
-        featureReport.design_capacity = (uint32_t)((float)battery_design_capacity * pack_voltage_V);
-        featureReport.full_charge_capacity = (uint32_t)((float)battery_design_capacity * effective_soh / 100.0f * pack_voltage_V);
-        featureReport.warning_capacity_limit = (uint32_t)((float)battery_design_capacity * 1 / 100.0f * pack_voltage_V);  // 1% 警告阈值
-        featureReport.remaining_capacity_limit = (uint32_t)((float)battery_design_capacity * 5 / 100.0f * pack_voltage_V);  // 5% 最低阈值
+        float pack_voltage_V = (float)((uint32_t)series_count * nominal_voltage) / 1000.0f;
+        featureReport.design_capacity = (uint32_t)((float)design_capacity * pack_voltage_V);
+        featureReport.full_charge_capacity = (uint32_t)((float)design_capacity * effective_soh / 100.0f * pack_voltage_V);
+        featureReport.warning_capacity_limit = (uint32_t)((float)design_capacity * 1 / 100.0f * pack_voltage_V);  // 1% 警告阈值
+        featureReport.remaining_capacity_limit = (uint32_t)((float)design_capacity * 5 / 100.0f * pack_voltage_V);  // 5% 最低阈值
         featureReport.remaining_capacity = (uint32_t)((float)gs.bms.capacity_remaining * pack_voltage_V);
         
     } else {

@@ -14,7 +14,8 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UPS 控制中心</title>
-<style id="dynamic-css"></style>
+<style>%COMMON_CSS%%CONFIG_CSS%%OTA_CSS%%WIZARD_CSS%</style>
+<script>window.CONFIG_MODE=%CONFIG_MODE%;window.CURLANG='%CURLANG%';window.CELL_COUNT=%INITIAL_CELLS%;window.IW=[%WINDOWS%];window.WSTOKEN='%WSTOKEN%';</script>
 </head>
 <body>
 <div class="toast-container" id="toastBox"></div>
@@ -79,19 +80,20 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="row"><span class="lb" data-i18n="lblShtHumid">SHTC3湿度</span><span class="vl" id="shtH">-- %</span></div>
 </div>
 </div>
-<div class="card" style="margin-top:16px">
-<div class="card-t" data-i18n="cardLogFiles">日志文件</div>
+<details class="card extra">
+<summary data-i18n="cardLogFiles">日志文件</summary>
 <p style="color:#888;font-size:12px;margin:4px 0 10px" data-i18n="logFilesDesc">系统日志文件，保存在 SPIFFS 分区 /log/ 目录下，保留 7 天</p>
 <button type="button" class="btn" style="margin-bottom:10px;font-size:12px;padding:4px 12px" onclick="loadLogFiles()" data-i18n="btnRefreshLog">刷新日志文件列表</button>
+<button type="button" class="btn btn-r" style="margin-bottom:10px;font-size:12px;padding:4px 12px" onclick="clearLogFiles()" data-i18n="btnClearLog">清空日志</button>
 <div id="logFileList" style="font-size:13px;color:#666" data-i18n="btnClickLoad">点击上方按钮加载</div>
-</div>
+</details>
 </div>
 
 <!-- ===== 面板：BMS 状态 (含 BQ76920 寄存器) ===== -->
 <div class="pnl" id="p-bms">
 <div class="grid">
 <div class="card"><div class="card-t" data-i18n="cardBattery">电池状态</div>
-<div class="bigv" id="b_soc">--<span class="bigu">%</span></div>
+<div class="soc-line"><span class="bigv" id="b_soc">--<span class="bigu">%</span></span><span id="socCalHint" data-i18n="socCalHint" hidden>待校准</span></div>
 <div class="pb"><div class="pf" id="b_soc_bar">0%</div></div>
 <div class="row"><span class="lb" data-i18n="lblHealth">健康度</span><span class="vl" id="b_soh">-- %</span></div>
 <div class="row"><span class="lb" data-i18n="lblTemp">温度</span><span class="vl" id="b_t">-- °C</span></div>
@@ -123,15 +125,17 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="stat-box"><div class="stat-label" data-i18n="lblIrSample">内阻采样（实验性功能）</div><div class="stat-value" id="b_ir_cnt">--</div></div>
 </div>
 </div>
-<div class="card-t" style="margin:20px 0 12px;font-size:14px;font-weight:600" data-i18n="cardBq76920Regs">BQ76920 寄存器状态</div>
+<details class="card extra" id="bmsRegs" ontoggle="refreshRegisters()">
+<summary data-i18n="cardBq76920Regs">BQ76920 寄存器状态</summary>
 <div id="r76" class="grid"></div>
+</details>
 
-<div class="card" style="margin-top:16px">
-<div class="card-t" data-i18n="cardRawFiles">原始采样数据文件</div>
+<details class="card extra">
+<summary data-i18n="cardRawFiles">原始采样数据文件</summary>
 <p style="color:#888;font-size:12px;margin:4px 0 10px" data-i18n="rawFilesDesc">每分钟采集一次，保存在 SPIFFS 分区 /raw/ 目录下，保留 30 天</p>
 <button type="button" class="btn" style="margin-bottom:10px;font-size:12px;padding:4px 12px" onclick="loadRawFiles()" data-i18n="btnRefreshRaw">刷新采样文件列表</button>
 <div id="rawFileList" style="font-size:13px;color:#666" data-i18n="btnClickLoad">点击上方按钮加载</div>
-</div>
+</details>
 
 
 </div>
@@ -160,8 +164,10 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="row"><span class="lb">TBSTAT</span><span class="vl" id="p_tb">--</span></div>
 </div>
 </div>
-<div class="card-t" id="regTitle" style="margin:20px 0 12px;font-size:14px;font-weight:600">BQ24780S <span data-i18n="wzRegTitle">寄存器状态</span></div>
+<details class="card extra" id="powerRegs" ontoggle="refreshRegisters()">
+<summary><span id="regTitle">BQ24780S</span> <span data-i18n="wzRegTitle">寄存器状态</span></summary>
 <div id="r24" class="grid"></div>
+</details>
 </div>
 
 <!-- ===== 面板：Webhook 告警配置 ===== -->
@@ -170,7 +176,7 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="card-t" data-i18n="whPanelTitle">🔔 Webhook 告警配置</div>
 <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:8px"><input type="checkbox" id="wh_global_en" onchange="whToggleGlobal()"><span data-i18n="whGlobalEnable">全局启用</span></label>
 <p style="color:#888;font-size:12px;margin:0 0 10px" data-i18n="whDesc">配置自定义 Webhook 告警推送，支持值阈值和状态变化触发。Token / Key 可嵌入 URL、Header 与消息模板</p>
-<details class="wh-vars" open>
+<details class="wh-vars" ontoggle="whRenderVars()">
 <summary data-i18n="whVarsTitle">📖 可用模板变量说明</summary>
 <div class="wh-vars-grid" id="whVars"></div>
 </details>
@@ -199,7 +205,7 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="wh-ep-body" style="display:none">
 <fieldset class="fs">
 <legend class="lg" data-i18n="whBasicConfig">基础配置</legend>
-<div class="fg"><label data-i18n="whName">自定义名</label><input type="text" class="wh-ep-name" placeholder="如" oninput="whNameChanged(this)"></div>
+<div class="fg"><label data-i18n="whName">自定义名</label><input type="text" class="wh-ep-name" placeholder="如bark，微信" oninput="whNameChanged(this)"></div>
 <div class="fg"><label data-i18n="whUrl">URL</label><input type="url" class="wh-ep-url" placeholder="https://api.day.app/{key}/{title}/{description}"></div>
 <div class="fg"><label data-i18n="whMethod">请求方式</label><select class="wh-ep-method"><option value="0">POST</option><option value="1">GET</option></select></div>
 <div class="fg"><label data-i18n="whToken">认证 Token</label><input type="password" class="wh-ep-token" placeholder="输入 Token，可嵌入 {token}" autocomplete="off"><span class="wh-saved-hint" data-i18n="whSavedHint" style="font-size:11px;color:#888;display:none">已保存（留空则清除）</span></div>
@@ -300,15 +306,15 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 
 <!-- ===== 面板：系统配置 ===== -->
 <div class="pnl" id="p-config">
-<div style="display:flex;gap:0;margin-bottom:14px;background:#fff;border-radius:8px;border:1px solid #e8e8e8;overflow:hidden">
-<div class="si active" data-i18n="cfgSystem" data-tab="system" onclick="showCfg('system',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">⚙️ 系统设置</div>
-<div class="si" data-i18n="cfgHardware" data-tab="hardware" onclick="showCfg('hardware',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">🔊 硬件控制</div>
-<div class="si" data-i18n="cfgBms" data-tab="bms" onclick="showCfg('bms',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">🔋 BMS 配置</div>
-<div class="si" data-i18n="cfgWindows" data-tab="windows" onclick="showCfg('windows',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">⏰ 充电窗口</div>
-<div class="si" data-i18n="cfgPower" data-tab="power" onclick="showCfg('power',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">⚡ 电源管理</div>
-<div class="si" data-i18n="cfgAuth" data-tab="auth" onclick="showCfg('auth',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">🔐 访问账户</div>
-<div class="si" data-i18n="cfgCalibration" data-tab="calibration" onclick="showCfg('calibration',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">📐 校准系数</div>
-<div class="si" data-i18n="cfgShipping" data-tab="shipping" onclick="showCfg('shipping',this)" style="border-left:none;border-bottom:3px solid transparent;padding:8px 14px">📦 运输模式</div>
+<div class="cfg-tabs">
+<button class="si active" data-i18n="cfgSystem" data-tab="system" onclick="showCfg('system',this)">⚙️ 系统设置</button>
+<button class="si" data-i18n="cfgHardware" data-tab="hardware" onclick="showCfg('hardware',this)">🔊 硬件控制</button>
+<button class="si" data-i18n="cfgBms" data-tab="bms" onclick="showCfg('bms',this)">🔋 BMS 配置</button>
+<button class="si" data-i18n="cfgWindows" data-tab="windows" onclick="showCfg('windows',this)">⏰ 充电窗口</button>
+<button class="si" data-i18n="cfgPower" data-tab="power" onclick="showCfg('power',this)">⚡ 电源管理</button>
+<button class="si" data-i18n="cfgAuth" data-tab="auth" onclick="showCfg('auth',this)">🔐 访问账户</button>
+<button class="si" data-i18n="cfgCalibration" data-tab="calibration" onclick="showCfg('calibration',this)">📐 校准系数</button>
+<button class="si" data-i18n="cfgShipping" data-tab="shipping" onclick="showCfg('shipping',this)">📦 运输模式</button>
 </div>
 
 <div class="pnl active" id="p-cfg-system">
@@ -355,9 +361,16 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="fg"><label data-i18n="cfgVolume">🔉 音量:</label><input type="range" id="vl" min="0" max="100" value="%VOLUME_VALUE%" oninput="document.getElementById('vv').textContent=this.value+'%'"><span id="vv" style="color:#888;font-size:12px;min-width:36px">%VOLUME_LEVEL%</span></div>
 <div class="fg"><label data-i18n="cfgLedBrightness">💡 LED 亮度:</label><input type="range" id="lb" min="0" max="100" value="%LIGHT_VALUE%" oninput="document.getElementById('lv').textContent=this.value+'%'"><span id="lv" style="color:#888;font-size:12px;min-width:36px">%LIGHT_BRIGHTNESS%</span></div>
 </fieldset>
+<fieldset class="fs">
+<legend class="lg" data-i18n="cfgMiot">📶 米家蓝牙广播</legend>
+<p style="color:#aaa;font-size:12px;margin-bottom:8px" data-i18n="cfgMiotDesc">本机伪装领普智能温湿度计KS2(KS2BB,MiBeacon加密广播)，经蓝牙网关上报UPS数据，无需实体小米传感器。新旧板均启用，与小米传感器桥接并存(各自独立设备)。电池温度→温度，SOC→湿度，SOH→电量；断电/恢复/告警→按键单击/双击/长按事件(可触发米家自动化)。</p>
+<div style="padding:7px 0;border-bottom:1px solid rgba(0,0,0,0.04);font-size:13px"><span class="lb" data-i18n="cfgMiotState">绑定状态:</span><span class="vl" id="miotSt" style="margin-left:10px">--</span></div>
+<div style="padding:7px 0;border-bottom:1px solid rgba(0,0,0,0.04);font-size:13px"><span class="lb" data-i18n="cfgMiotWin">广播窗口:</span><span class="vl" id="miotWin" style="margin-left:10px">--</span></div>
+<div style="margin-top:6px"><button type="button" class="btn" id="miotPairBtn" onclick="miotPair()" data-i18n="miotPairBtn">开启配对(2分钟)</button><button type="button" class="btn" id="miotUnbindBtn" style="display:none" onclick="miotUnbind()" data-i18n="miotUnbindBtn">解除绑定</button></div>
+</fieldset>
 <fieldset class="fs" id="xiaomiSection" style="display:%XIAOMI_SECTION_DISPLAY%">
 <legend class="lg" data-i18n="cfgXiaomi">📡 小米传感器桥接</legend>
-<p style="color:#aaa;font-size:12px;margin-bottom:8px" data-i18n="cfgXiaomiDesc">通过I2C从机模拟SHTC3传感器，供米家温湿度计2读取UPS数据。仅新版PCB支持。电池温度→温度，SOC→湿度。(配置后需要重启生效)</p>
+<p style="color:#aaa;font-size:12px;margin-bottom:8px" data-i18n="cfgXiaomiDesc">通过I2C从机模拟SHTC3传感器，供米家温湿度计2读取UPS数据。仅新版PCB支持。电池温度→温度，SOC→湿度。(配置后需要重启生效)旧的解决方案，现在已经不推荐。</p>
 <div class="fg"><label data-i18n="cfgSensorBridge">传感器桥接:</label><label class="cl"><input type="checkbox" id="xiaomi_en" %XIAOMI_CHECKED%><span style="margin-left:8px" data-i18n="cfgEnabled">启用</span></label></div>
 </fieldset>
 </div>
@@ -444,16 +457,17 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <fieldset class="fs">
 <legend class="lg" data-i18n="cfgCalibration">📐 ADC 校准系数</legend>
 <p style="color:#666;font-size:13px;margin:8px 0;line-height:1.6" data-i18n="cfgCalDesc">校正系数范围：50-255（表示 0.50x - 2.55x），100 = 1.00x（无校正）。修改后点击"保存校准"立即生效。</p>
-<div id="calContainer" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-top:12px"></div>
+<div id="calContainer" class="grid" style="gap:12px;margin-top:12px"></div>
 <div class="fa" style="margin-top:16px;display:flex;align-items:center;gap:12px">
-<button type="button" class="btn" onclick="saveCalibration()" data-i18n="cfgSaveCal">保存校准</button>
-<span id="calStatus" style="font-size:14px;color:#999"></span>
+<button type="button" id="calSave" class="btn" disabled onclick="saveCalibration()" data-i18n="cfgSaveCal">保存校准</button>
+<button type="button" id="calRetry" class="btn btn-d" hidden onclick="loadCalibration()" data-i18n="jsCalRetry">重新加载</button>
+<span id="calStatus" role="status" style="font-size:14px;color:#666"></span>
 </div>
 </fieldset>
 <fieldset class="fs" style="border:2px solid #faad14;border-radius:8px;margin-top:16px">
 <legend class="lg" style="color:#faad14" data-i18n="cfgBatteryReset">🔄 电池数据重置</legend>
 <p style="color:#666;font-size:13px;margin:8px 0;line-height:1.6" data-i18n="cfgBatteryResetDesc">更换新电池后，重置 BMS 中记录的电池健康度(SOH)、循环次数、均衡统计数据。重置后系统将从开路电压重新初始化 SOC。</p>
-<button type="button" class="btn" style="background:#faad14;border-color:#faad14" onclick="resetBatteryData()" data-i18n="cfgResetBtn">重置电池数据</button>
+<button type="button" class="btn btn-w" onclick="resetBatteryData()" data-i18n="cfgResetBtn">重置电池数据</button>
 <span id="resetBmsStatus" style="font-size:14px;color:#999;margin-left:12px"></span>
 </fieldset>
 </div>
@@ -462,7 +476,7 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <fieldset class="fs" style="border:2px solid #ff4d4f;border-radius:8px">
 <legend class="lg" style="color:#ff4d4f" data-i18n="cfgShippingTitle">📦 运输以及存储模式</legend>
 <p style="color:#666;font-size:13px;margin:8px 0;line-height:1.6" data-i18n="cfgShippingDesc">此模式会让bq76920电池管理芯片进入运输模式，也就是睡眠模式，将不会响应任何指令，一旦进入此模式，需要点按对应的硬件开关才能启用电池，此模式推荐运输或者长时间不使用情况下再执行。</p>
-<button type="button" class="btn" style="background:#ff4d4f;border-color:#ff4d4f" onclick="enterShipMode()" data-i18n="cfgEnterMode">进入此模式</button>
+<button type="button" class="btn btn-r" onclick="enterShipMode()" data-i18n="cfgEnterMode">进入此模式</button>
 </fieldset>
 </div>
 
@@ -686,7 +700,7 @@ const char SPA_PAGE_TEMPLATE[] PROGMEM = R"rawliteral(
 <div class="foot"><span id="updT">--</span></div>
 </div>
 </div>
-<script id="dynamic-js"></script>
+<script>%SPA_JS%</script>
 </body>
 </html>
 )rawliteral";

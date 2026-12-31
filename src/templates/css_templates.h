@@ -13,14 +13,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text'
 /* macOS 风格顶栏 - 磨砂玻璃效果 */
 .topbar{background:rgba(245,245,247,0.82);backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px);padding:0 20px;border-bottom:1px solid rgba(0,0,0,0.1);display:flex;align-items:center;height:52px;gap:16px;position:sticky;top:0;z-index:100}
 
-/* macOS 交通灯窗口控制按钮 */
-.traffic-lights{display:flex;gap:8px;align-items:center;margin-right:8px}
-.tl{width:12px;height:12px;border-radius:50%;cursor:pointer;transition:all .15s ease}
-.tl-close{background:#ff5f57}
-.tl-minimize{background:#febc2e}
-.tl-maximize{background:#28c840}
-.tl:hover{opacity:0.8;transform:scale(1.1)}
-
 .topbar h1{font-size:15px;font-weight:600;color:#1d1d1f;white-space:nowrap;letter-spacing:-0.01em}
 .topbar-info{display:flex;gap:16px;font-size:12px;color:#86868b;flex-wrap:wrap;margin-left:auto;align-items:center}
 .topbar-info span{white-space:nowrap;font-weight:500}
@@ -44,15 +36,21 @@ body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text'
 #p-config .pnl.active{display:block!important}
 
 /* 网格布局 */
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:16px}
 
 /* macOS 风格卡片 */
 .card{background:#fff;border-radius:12px;padding:18px;border:none;box-shadow:0 1px 3px rgba(0,0,0,0.06),0 1px 2px rgba(0,0,0,0.04);transition:box-shadow .2s ease}
 .card:hover{box-shadow:0 4px 12px rgba(0,0,0,0.08),0 2px 4px rgba(0,0,0,0.04)}
-.card-t{font-size:11px;color:#86868b;text-transform:uppercase;letter-spacing:.5px;margin-bottom:12px;font-weight:600}
+.card-t,.extra>summary{font-size:14px;color:#353540;font-weight:600}
+.card-t,.extra[open]>summary{margin-bottom:12px}
+.extra{margin-top:16px;padding:14px 18px}
+.extra>summary{cursor:pointer}
+.extra>.grid>.card{background:#f5f5f7;box-shadow:none;overflow-wrap:anywhere}
 
 /* 大数值显示 */
 .bigv{font-size:36px;font-weight:700;color:#1d1d1f;line-height:1;letter-spacing:-0.02em}
+.soc-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#socCalHint{font-size:12px;font-weight:600;color:#854600;background:#fff2d6;padding:4px 8px;border-radius:6px}
 .bigu{font-size:13px;color:#86868b;margin-left:4px;font-weight:500}
 
 /* 行样式 */
@@ -66,7 +64,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text'
 .pf{height:100%;border-radius:6px;transition:width .4s cubic-bezier(0.4,0,0.2,1);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;color:#fff;background:linear-gradient(135deg,#007AFF 0%,#5856D6 100%)}
 
 /* 电芯显示 */
-.cells{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:10px}
+.cells{display:grid;grid-template-columns:repeat(auto-fit,minmax(76px,1fr));gap:8px;margin-top:10px;overflow-wrap:anywhere}
 .cell{text-align:center;padding:10px 6px;background:linear-gradient(135deg,#f5f5f7 0%,#e8e8ed 100%);border-radius:10px;border:1px solid rgba(0,0,0,0.04)}
 .cn{font-size:10px;color:#86868b;font-weight:600}.cv{font-size:14px;font-weight:700;color:#1d1d1f;margin-top:3px}
 .ir{font-size:10px;color:#007aff;font-weight:600;margin-top:2px}
@@ -102,15 +100,27 @@ body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text'
 .foot{text-align:center;padding:10px;color:#86868b;font-size:11px;border-top:1px solid rgba(0,0,0,0.06);background:rgba(245,245,247,0.82);backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px);font-weight:500}
 
 /* 响应式 */
-@media(max-width:600px){.side{width:140px}.topbar h1{font-size:14px}.ct{padding:12px}.traffic-lights{display:none}}
+@media(max-width:720px){
+.topbar{height:auto;padding:10px 12px;gap:6px;flex-wrap:wrap}
+.topbar-info{gap:6px 12px;margin:0;min-width:0}
+#wifi{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.main-wrap{flex-direction:column}
+.side,.side-nav{display:flex;flex-direction:row;flex:none}
+.side{width:100%;padding:4px;overflow-x:auto;border-bottom:1px solid #ddd;white-space:nowrap;align-items:center}
+.side .si{padding:10px;border:0;border-radius:6px}
+.side .side-restart{margin:0 4px;padding:8px}
+.ct{padding:12px;flex:auto;min-width:0}
+#p-config .fs{min-width:0}
+#p-config .fg label{text-align:left}
+}
 
 /* 配置页标签 - macOS 分段控件风格 */
-#p-config .si{border-left:none!important;border-bottom:3px solid transparent;padding:10px 16px;font-weight:500}
+.cfg-tabs{display:flex;flex-wrap:wrap;margin-bottom:14px;background:#fff;border-radius:8px;border:1px solid #e8e8e8}
+#p-config .si{border:none;background:transparent;border-bottom:3px solid transparent;padding:10px 14px;font-weight:500}
 #p-config .si:hover{background:rgba(0,0,0,0.04)}
 #p-config .si.active{background:transparent;color:#007AFF;border-bottom-color:#007AFF;font-weight:600}
 
-/* 配置标签栏 - 窄屏横向滚动 */
-@media(max-width:720px){#p-config>div:first-child{overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none}#p-config>div:first-child::-webkit-scrollbar{display:none}#p-config .si{white-space:nowrap;flex-shrink:0}}
+@media(max-width:720px){#p-config .si{flex:1 0 46%;text-align:center;padding:8px 4px}}
 
 /* Toast 通知 */
 .toast-container{position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
@@ -166,9 +176,11 @@ const char CONFIG_CSS[] PROGMEM = R"rawliteral(
 .btn{background:linear-gradient(135deg,#007AFF 0%,#0055CC 100%);color:#fff;padding:10px 24px;border:none;cursor:pointer;border-radius:8px;font-size:13px;font-weight:600;transition:all .2s ease;box-shadow:0 1px 2px rgba(0,122,255,0.2)}
 .btn:hover{background:linear-gradient(135deg,#0066DD 0%,#0044AA 100%);box-shadow:0 4px 12px rgba(0,122,255,0.3);transform:translateY(-1px)}
 .btn:active{transform:translateY(0);box-shadow:0 1px 2px rgba(0,122,255,0.2)}
+#calSave:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
 
 .btn-d{background:#fff;color:#1d1d1f;border:1.5px solid #d1d1d6;box-shadow:none}.btn-d:hover{background:#f5f5f7;border-color:#8e8e93;box-shadow:0 2px 6px rgba(0,0,0,0.06)}
 .btn-r{background:linear-gradient(135deg,#ff3b30 0%,#d70015 100%);box-shadow:0 1px 2px rgba(255,59,48,0.2)}.btn-r:hover{background:linear-gradient(135deg,#ff453a 0%,#e0115f 100%);box-shadow:0 4px 12px rgba(255,59,48,0.3)}
+.btn-w{background:linear-gradient(135deg,#faad14 0%,#d48806 100%);box-shadow:0 1px 2px rgba(250,173,20,0.25)}.btn-w:hover{background:linear-gradient(135deg,#ffc53d 0%,#e8970a 100%);box-shadow:0 4px 12px rgba(250,173,20,0.35)}
 
 .fa{text-align:center;margin-top:20px;padding:16px;border-top:1px solid rgba(0,0,0,0.06)}
 

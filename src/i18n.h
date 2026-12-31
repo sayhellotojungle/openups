@@ -218,6 +218,18 @@ enum StrId : uint16_t {
     STR_WH_F_PWR_TIMEOUT,           // "充电超时"
     STR_WH_F_PWR_I2C,               // "I2C通信错误"
 
+    // === 配置：/save API 响应 ===
+    STR_CFG_SAVED,                  // "配置已保存" / "Configuration saved successfully"
+    STR_CFG_CHEM_CHANGED,           // "电池类型已切换，电池数据已重置" / "Battery chemistry changed. Battery data reset"
+    STR_CFG_SAVED_APPLIED,          // "配置已保存并生效" / "Configuration saved and applied successfully"
+
+    // === Webhook：测试（异步） ===
+    STR_WH_TEST_QUEUED,             // "测试消息已入队，等待发送结果" / "Test message queued, waiting for result"
+    STR_WH_TEST_QUEUE_FULL,         // "测试队列已满，请稍后重试" / "Test queue is full, please retry later"
+
+    // === Webhook：配置验证（追加） ===
+    STR_WH_V_URL_SCHEME,            // "端点 %u URL 缺少 http(s):// 前缀" / "Endpoint %u URL missing http(s):// prefix"
+
     STR_COUNT                       // 字符串总数
 };
 

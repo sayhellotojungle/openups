@@ -9,24 +9,17 @@ An intelligent lithium battery UPS control system based on ESP32-S3, using BQ247
 > **为什么不用铅酸 UPS？** 铅酸 UPS 待机功耗 10W+，体积笨重。本项目面向小功率主机、NAS、软路由、网络设备等场景，锂电池方案更小巧、更省电、更安静。
 > **Why not lead-acid UPS?** Lead-acid UPS has 10W+ standby power consumption and bulky size. This project targets low-power hosts, NAS, soft routers, and network devices — lithium battery solutions are smaller, more energy-efficient, and quieter.
 
-> **会不会炸飞老铁？** 做这个东西的初衷就是思考——为什么锂电池不安全？一个是电池管理问题，一个是心理暗示。电池管理方面，放弃粗暴的浮充方式，可设定充电起止范围，让电池在最佳区间保存，同时可精准限定充电电压、电流，还可以限定充电窗口时间，再就是电池管理芯片也要用好的，很多芯片的误差范围很大。心理方面，那就把所有信息都透明显示、可监控，这不还可以用 HA 或者米家联动嘛。其实家里锂电池设备好多——笔记本电脑、各种吸尘器、扫地机器人、洗地机、牙刷、剃须刀……如果谈不安全，都不安全。而且本项目的设计就是让电池一直处于安全的中间电量阶段范围（40%～80%），UPS 充电次数很少，一年也就几次。
-> **Will it explode?** The original motivation was to think — why are lithium batteries unsafe? Two factors: battery management and psychological perception. On management: we abandon crude float charging, allowing configurable charge start/stop ranges to keep batteries in optimal zones, with precise voltage/current limits and time windows. Quality battery management chips matter — many have large error margins. On perception: display all information transparently and make it monitorable — you can even integrate with Home Assistant or Xiaomi Home. Actually, many household devices use lithium batteries — laptops, vacuums, robot vacuums, floor washers, electric toothbrushes, razors... If we're talking about safety risks, they all have them. Moreover, this project keeps batteries in the safe middle range (40%~80%), with very few charge cycles per year — just a few times.
+> **安全性设计** 项目从电池管理与状态透明两方面降低风险。管理上不采用持续浮充，可设定充电起止 SOC（默认 40%–80%）、充电电压与电流上限及定时充电窗口，并使用 BQ76920 与 BQ24780S/BQ24800 等精度较高的管理芯片。状态上通过 Web、MQTT/Home Assistant 与米家公开遥测数据和告警信息。电池长期保持在中间电量区间，可显著减少循环次数。
+> **Safety Design** The project reduces risk through battery management and transparent status reporting. Instead of continuous float charging, it provides configurable charge start/stop SOC (40%–80% by default), voltage/current limits, and scheduled charging windows, using BQ76920 and BQ24780S/BQ24800 management ICs. Telemetry and alerts are exposed via the Web UI, MQTT/Home Assistant, and Xiaomi Home. Keeping the battery in the mid-SOC range greatly reduces cycle count.
 
-> **为什么不用磷酸铁锂？** 磷酸铁锂长期处于浅充浅放状态，库仑计会有巨大积累误差，也许某天真正停电就失速了。综合来说，还是三元锂更符合预期。
->
-> **Why not LiFePO4?** LiFePO4 in long-term shallow charge/discharge cycles causes huge accumulated errors in the coulomb counter — when a real power outage occurs, it may fail unexpectedly. Overall, ternary lithium (NCM/NCA) better meets expectations.
->
-> ----------------------------------------------------------
->
-> **最新代码新增了磷酸铁锂的支持，可我没有磷酸铁锂电池，所以并没有测试，请自行评估。**
->
-> **The latest commit adds support for LFP (LiFePO₄) batteries. However, since I don't have an LFP battery on hand, this feature has not been tested. Use at your own risk.**
+> **电池化学体系选择** 本项目支持三元锂（NCM，默认）与磷酸铁锂（LiFePO4）。三元锂的 OCV-SOC 曲线斜率较明显，更适用于长期浅充浅放场景下的电量估算。磷酸铁锂电压平台平坦，浅循环中库仑计的累计误差难以通过 OCV 消除，因此固件为 LFP 单独实现了以库仑计为主、满电/空电锚点校准的 `BMS_LFP` 算法；锚点之间不进行 SOH 学习，首次使用需要完成锚点校准。综合浅充浅放的使用方式，默认推荐三元锂。
+> **Battery Chemistry Selection** Both ternary lithium (NCM, default) and LiFePO4 are supported. NCM has a steeper OCV-SOC slope, which suits long-term shallow charge/discharge estimation. LiFePO4 has a flat voltage plateau where accumulated coulomb-counter error cannot be corrected by OCV; the firmware therefore provides a dedicated `BMS_LFP` algorithm based on coulomb counting with full/empty anchor calibration, without SOH learning between anchors. First use requires anchor calibration. NCM remains the default recommendation for shallow-cycle UPS use.
 
-> **怎么接入米家？** 把米家温湿度计上的传感器拆掉，通过 I2C 连接到主板。系统模拟 I2C Slave（SHTC3 协议），将电池温度和 SOC（用湿度字段替代）传送给米家温湿度计，从而接入米家智能家居生态。当然这个功能是可选的——毕竟要拆一只温湿度计来实现。详见 [版本说明 - v2 特性变化](#v2-特性变化)。
-> **How to integrate with Xiaomi Home?** Remove the sensor from a Xiaomi temperature/humidity monitor and connect it to the mainboard via I2C. The system simulates an I2C Slave (SHTC3 protocol), transmitting battery temperature and SOC (using the humidity field) to the Xiaomi monitor, thereby integrating into the Xiaomi smart home ecosystem. This feature is optional — it requires disassembling a monitor. See [Version Notes - v2 Feature Changes](#v2-feature-changes).
+> **怎么接入米家？** 主板原生伪装成领普智能温湿度计 KS2（KS2BB），通过 MiBeacon 加密蓝牙广播上报，无需任何额外硬件：电池温度→温度、SOC→湿度、SOH→电量；另外**断电→单击、市电恢复→双击、告警(警告/故障)→长按**三个按键事件帧可直接作为米家自动化的触发条件。BLE 采用**潮汐制**：广播栈默认整体拆除（BLE 栈与 GATT 合计占用约 86KB 内部 RAM，96KB 可用内存作为开窗闸门；常驻会挤压 Web 和 lwIP 内存），米家"添加设备"或重配对前，先在 Web 页 **系统设置 → 米家蓝牙广播 → "开启配对(2分钟)"** 打开发现窗，到期自动关闭；绑定后数据经每 2 分 15 秒一次的 45 秒遥测窗上报（米家曲线最长约 2 分 15 秒延迟），断电/恢复/告警事件自动开启约 7.5 秒事件窗快播。未绑定时 BLE 栈不常驻。旧方案（拆掉米家温湿度计上的传感器，经 I2C 连接主板，系统模拟 SHTC3 Slave 把电池温度和 SOC 用湿度字段传给温湿度计）仍然保留，可与新方案并存，但已不推荐。协议实现移植自开源项目 [miot-ble-sdk](https://github.com/haohaozi328-arch/miot-ble-sdk)，详见[致谢](#致谢)。详见 [版本说明 - v2 特性变化](#v2-特性变化)。
+> **How to integrate with Xiaomi Home?** The mainboard natively spoofs a Linptech Smart Temperature/Humidity Monitor KS2 (KS2BB) and reports via encrypted MiBeacon BLE advertising, no extra hardware needed: battery temp→Temp, SOC→Humidity, SOH→Battery; plus **power loss→click, power restore→double-click, alert(warning/fault)→long-press** button events that directly trigger Mi Home automations. The BLE stack runs in **duty-cycle mode**: it is torn down by default (BLE stack and GATT occupy ~86 KB of internal RAM; opening a window requires 96 KB free). Before "Add device" or re-pairing in Mi Home, open a 2-minute discovery window via **Settings → Mi Home BLE Beacon → "Start Pairing (2 min)"** on the web page; it closes itself on expiry. After binding, data is reported through a 45-second telemetry window every 2 min 15 s (Mi Home curves may lag up to ~2 min 15 s), and events open a ~7.5-second broadcast window automatically. When unbound, the stack stays down. The legacy solution (remove the sensor from a Xiaomi temperature/humidity monitor, wire it to the mainboard via I2C; the system emulates an SHTC3 slave and feeds battery temperature and SOC through the humidity field) is still supported and can coexist, but is no longer recommended. The protocol stack is ported from the open-source project [miot-ble-sdk](https://github.com/haohaozi328-arch/miot-ble-sdk), see [Acknowledgments](#acknowledgments). See [Version Notes - v2 Feature Changes](#v2-feature-changes).
 
-> **电池的选择** 其实UPS常年都是空置，很难使用到一次，一年也就充电多次，没有必要用全新的电池，但一定要用可靠的电池。比如说家里各个设备淘汰下来的电池，吸尘器，扫地机器人，洗地机，甚至手电钻等等，都可以梯次利用，作为ups发光发热。不过这些设备电池在使用前，一定要尽量充电到电压一致，靠bq76920那微弱的平衡能力（增加外置大功率平衡是没有必要的），是需要很久很久很久的。
-> **Battery selection** UPS units are typically idle, rarely used, and only charge a few times per year — there's no need for brand new batteries, but they must be reliable. For example, retired batteries from household devices (vacuums, robot vacuums, floor washers, even power drills) can be repurposed for UPS use. However, these batteries must be charged to matching voltages before use — relying on the BQ76920's slow balancing capability (external high-power balancing is unnecessary) would take an extremely long time.
+> **电池的选择** UPS 多数时间处于待机状态，每年仅充放数次，无须使用全新电池，但应选用可靠的电芯。家庭设备中淘汰下来的电池（吸尘器、扫地机器人、洗地机、手电钻等）可在核对状态后梯次利用。使用前应尽量将各节电芯充至电压一致；BQ76920 内置均衡速度较慢（约 20mV/天），大容量电池组建议增加外部均衡电路。
+> **Battery selection** UPS units are mostly idle and only cycle a few times per year; new cells are unnecessary, but reliable cells are. Retired batteries from household devices (vacuums, robot vacuums, floor washers, power drills) can be repurposed after verification. Charge all cells to matching voltages before use — the BQ76920's built-in balancing is slow (about 20 mV/day); for large-capacity packs, add external balancing circuitry.
 
 ## 功能特性
 ## Features
@@ -34,24 +27,26 @@ An intelligent lithium battery UPS control system based on ESP32-S3, using BQ247
 ### 核心功能
 ### Core Features
 
-- **USB HID UPS** — ESP32-S3 原生 USB 接口，Windows/macOS/Linux 自动识别为标准 UPS 设备，支持低电量安全关机
-- **USB HID UPS** — ESP32-S3 native USB interface, automatically recognized as standard UPS device by Windows/macOS/Linux, supports low-battery safe shutdown
-- **充放电管理** — BQ24780S/BQ24800 充电控制，支持自适应充电电流、定时充电窗口（5 组周计划）、混合供电模式
-- **Charge/Discharge Management** — BQ24780S/BQ24800 charging control with adaptive charge current, scheduled charging windows (5 weekly plans), hybrid power supply mode
-- **电池管理** — BQ76920 电池监控，库仑计 SOC 计算、SOH 学习、自动均衡、多重保护（OV/UV/OCD/SCD/OT）
-- **Battery Management** — BQ76920 battery monitoring with coulomb counter SOC calculation, SOH learning, auto-balancing, multiple protections (OV/UV/OCD/SCD/OT)
-- **Web 仪表盘** — SPA 单页应用，macOS 风格 UI，实时 WebSocket 数据推送（3 秒间隔）
-- **Web Dashboard** — SPA single-page application with macOS-style UI, real-time WebSocket data push (3-second interval)
-- **OTA 固件更新** — 网页拖拽上传固件，带签名校验，双分区安全升级
-- **OTA Firmware Update** — Web-based drag-and-drop firmware upload with signature verification, dual-partition safe upgrade
-- **MQTT 集成** — Home Assistant 自动发现，支持 TLS 加密连接
-- **MQTT Integration** — Home Assistant auto-discovery with TLS encrypted connection support
-- **Prometheus 监控** — `/metrics` 端点，可直接接入 Grafana
-- **Prometheus Monitoring** — `/metrics` endpoint, directly compatible with Grafana
-- **米家集成** — 借助米家温湿度计，绕道接入米家，实现温度，SOC与米家系统联动
-- **Xiaomi Home Integration** — Via Xiaomi temperature/humidity monitor, indirect integration with Xiaomi Home for temperature and SOC linkage
-- **WEBHOOK—**新增webhook用于信息推送（测试中，欢迎反馈）
-- **WEBHOOK—**New webhook added for message pushing (in testing, feedback is welcome)
+- **USB HID UPS** — ESP32-S3 原生 USB 接口（VID `0x051D` / PID `0x0002`），Windows/macOS/Linux 识别为标准 UPS，上报剩余容量、运行时间、PresentStatus 与电压；SOC<15% 置低容量位、SOC<3% 置关机预警位，由主机决定关机动作
+- **USB HID UPS** — ESP32-S3 native USB interface (VID `0x051D` / PID `0x0002`), recognized as a standard UPS by Windows/macOS/Linux; reports remaining capacity, run time to empty, PresentStatus, and voltage; sets low-capacity bit below 15% SOC and shutdown-imminent bit below 3% SOC for host-side shutdown
+- **充放电管理** — BQ24780S/BQ24800 充电控制，默认 SOC 40%–80% 启停、SOC 80% 以上线性降流至 100mA、5–55°C 充电温度门控、最多 5 组跨午夜周计划充电窗口、混合供电与 BQ24800 升压目标电压设定
+- **Charge/Discharge Management** — BQ24780S/BQ24800 charging control with default 40%–80% SOC start/stop, linear current taper to 100 mA above 80% SOC, 5–55 °C charge temperature gating, up to 5 cross-midnight weekly windows, hybrid power, and BQ24800 boost target voltage
+- **电池管理** — BQ76920 监控；NCM/LFP 双化学体系（`BMS_NCM` / `BMS_LFP`）、库仑计 SOC、锚点校准、SOH 学习、自动均衡、多重保护（OV/UV/OCD/SCD/OT）、运输模式、单体估算内阻与 NVS 学习数据持久化
+- **Battery Management** — BQ76920 monitoring; NCM/LFP chemistry classes (`BMS_NCM` / `BMS_LFP`), coulomb-counter SOC, anchor calibration, SOH learning, auto-balancing, multiple protections (OV/UV/OCD/SCD/OT), ship mode, per-cell internal resistance estimation, and NVS persistence of learned data
+- **Web 仪表盘** — SPA 单页应用，中英文切换（NVS 持久化），登录认证（SHA-256 口令、Cookie 会话或 Basic Auth），WebSocket 按客户端 3 秒请求返回状态
+- **Web Dashboard** — SPA single-page application with Chinese/English i18n (NVS-persisted), login authentication (SHA-256 password, Cookie session or Basic Auth), WebSocket status updates on 3-second client requests
+- **OTA 固件更新** — 网页拖拽上传 `.bin` 固件至 `POST /firmware`，校验项目标识前缀与最低版本（非密码学签名），双分区升级，上传前保存全部数据并释放 BLE 栈
+- **OTA Firmware Update** — Web drag-and-drop `.bin` upload to `POST /firmware`, checks project identifier prefix and minimum version (not a cryptographic signature), dual-partition upgrade, saves all data and releases the BLE stack before flashing
+- **MQTT 集成** — Home Assistant 自动发现（约 25 个传感器、10 个二进制传感器、3 个可控实体），指数退避重连；TLS 需编译期定义 `ASYNC_TCP_SSL_ENABLED`
+- **MQTT Integration** — Home Assistant auto-discovery (~25 sensors, 10 binary sensors, 3 controllable entities) with exponential reconnect backoff; TLS requires compile-time `ASYNC_TCP_SSL_ENABLED`
+- **Webhook 告警** — 最多 5 个端点 × 每端点 3 个触发器，32 条预置告警模板，值阈值与状态变化触发、迟滞去抖、触发/解除投递生命周期、失败重试、HTTPS 证书校验，配置保存在 SPIFFS
+- **Webhook Alerts** — up to 5 endpoints × 3 triggers each, 32 preset alert templates, value-threshold and state-change triggers with hysteresis, trigger/resolve delivery lifecycle, retries, HTTPS certificate verification, SPIFFS config persistence
+- **Prometheus 监控** — `/metrics` 端点（约 50 项指标，免认证），可直接接入 Grafana
+- **Prometheus Monitoring** — `/metrics` endpoint (~50 metrics, no auth), directly compatible with Grafana
+- **米家集成** — 本机伪装领普温湿度计 KS2，MiBeacon 加密广播直连米家（温度/SOC/SOH 三路映射 + 断电/恢复/告警按键事件触发自动化），无需额外硬件；另保留拆机 I2C 桥接旧方案（已不推荐）
+- **Xiaomi Home Integration** — Spoofs the Linptech KS2 thermometer, connects natively via encrypted MiBeacon advertising (temp/SOC/SOH + power loss/restore/alert button events for automations), no extra hardware; legacy disassembled-monitor I2C bridge also retained (no longer recommended)
+- **日志与诊断** — SPIFFS 按日文件日志（保留 7 天且总量上限 1MB）、原始采样与电流突变快照、RTC 内存崩溃环形缓冲（跨 panic/WDT 复位保留）、`/api/diag` 与 `/api/crash` 诊断接口
+- **Logging and Diagnostics** — SPIFFS daily file logs (7-day retention, 1 MB cap), raw samples and current-burst snapshots, RTC-memory crash ring buffer retained across panic/WDT resets, `/api/diag` and `/api/crash` diagnostics
 
 ### 保护机制
 ### Protection Mechanisms
@@ -67,12 +62,28 @@ An intelligent lithium battery UPS control system based on ESP32-S3, using BQ247
 | Overcurrent Protection (OCD) | Discharge current exceeds limit |
 | 短路保护 (SCD) | 短路快速响应 |
 | Short Circuit Protection (SCD) | Fast short-circuit response |
-| 过温保护 | 板载 + 环境温度双重检测 |
-| Overtemperature Protection | Board + ambient temperature dual detection |
+| 过温保护 | 板载 + 环境温度双重检测，恢复需低于阈值 10°C |
+| Overtemperature Protection | Board + ambient temperature dual detection; recovery requires 10 °C below threshold |
+| 充电温度门控 | 电池温度低于 5°C 或高于 55°C 停止充电，恢复迟滞 2°C |
+| Charge Temperature Gating | Charging stops below 5 °C or above 55 °C, with 2 °C recovery hysteresis |
 | 充电超时 | 防止异常长时间充电 |
 | Charge Timeout | Prevents abnormal prolonged charging |
+| I2C 通信丢失 | 连续 5 次失败后置位芯片故障并冻结最后一次有效读数 |
+| I2C Communication Loss | Sets chip fault after 5 consecutive failures and freezes the last valid readings |
 | 系统状态机 | INIT → NORMAL → WARNING → CRITICAL 四级状态管理 |
 | System State Machine | INIT → NORMAL → WARNING → CRITICAL four-level state management |
+
+## 已知问题
+## Known Issues
+
+- **米家广播窗口期内的短暂共存干扰（已按设计缓解）** — v1.5.0 起 BLE 栈采用潮汐制：默认整体拆除（BLE 栈与 GATT 合计占用约 86KB 内部 RAM，96KB 可用内存作为开窗闸门），未绑定时不常驻；仅在配对窗（Web 按钮触发 2 分钟）、遥测窗（每 2 分 15 秒一次，持续 45 秒）、事件窗（约 7.5 秒）内驻留。窗口期间大 HTTP 响应可能略慢，窗口结束即恢复；小接口与 API/MQTT 监控无感知。绑定后米家曲线数据最长约 2 分 15 秒延迟，按键事件不受影响。
+  **Brief coexistence interference during BLE windows (mitigated by design)** — since v1.5.0 the BLE stack is duty-cycled: torn down by default (~86 KB internal RAM for BLE stack and GATT; 96 KB free memory is the window gate), and never resident when unbound; it is active only during the pairing window (2 min, web button), telemetry window (45 s every 2 min 15 s), and event window (~7.5 s). Large HTTP responses may be slightly slower inside a window only; Mi Home curves lag up to ~2 min 15 s by design; button events are unaffected.
+- **MQTT TLS 默认未启用** — 代码中的 TLS 分支受 `ASYNC_TCP_SSL_ENABLED` 宏控制，当前依赖库未定义该宏；Webhook 的 HTTPS 证书校验不受此影响。
+  **MQTT TLS disabled by default** — the TLS path is guarded by `ASYNC_TCP_SSL_ENABLED`, which is not defined by the current AsyncTCP library; Webhook HTTPS certificate verification is unaffected.
+- **USB HID 不处理主机下发的 SET_FEATURE** — 仅向上位机上报低电量与关机预警状态，主机需自行实现关机策略。
+  **USB HID does not handle host SET_FEATURE** — it only reports low-battery and shutdown-imminent status; the host must implement its own shutdown policy.
+- **Webhook 预置阈值为静态值** — 一键应用的模板不会随用户自定义的电池保护阈值自动调整，每个端点最多 3 个触发器。
+  **Webhook preset thresholds are static** — applied presets do not track custom battery protection thresholds; each endpoint supports at most 3 triggers.
 
 ## 版本说明
 ## Version Notes
@@ -83,26 +94,26 @@ An intelligent lithium battery UPS control system based on ESP32-S3, using BQ247
 v2 与 v1 最大的区别是从开发板换成了贴片模块，去掉了一个 USB 口，缩小了整体体积。
 The biggest difference between v2 and v1 is switching from a development board to a SMT module, removing one USB port, and reducing overall size.
 
-v1 与 v2 都支持 **BQ24780S** 与 **BQ24800**，两者引脚兼容。区别是 BQ24800 支持升压输出——有总比没有好。
-Both v1 and v2 support **BQ24780S** and **BQ24800**, which are pin-compatible. The difference is BQ24800 supports boost output — better to have than not.
+v1 与 v2 都支持 **BQ24780S** 与 **BQ24800**，两者引脚兼容。区别是 BQ24800 支持升压输出，可在市电掉电时维持设定的输出电压。
+Both v1 and v2 support **BQ24780S** and **BQ24800**, which are pin-compatible. BQ24800 additionally supports boost output to maintain a configured output voltage during power loss.
 
-> v2 用 **4 层板**，6 层板是因为领错了券，纯属浪费，对不起嘉立创。
-> v2 uses a **4-layer PCB**; the 6-layer board was due to a coupon mistake — a waste, apologies to JLCPCB.
+> v2 采用 **4 层板**，另有 6 层板打样版本作为历史版本保留。
+> v2 uses a **4-layer PCB**; a 6-layer prototype was also fabricated and is kept as a historical revision.
 
 ### v2 特性变化
 ### v2 Feature Changes
 
-v2 没有使用开发板，因此没有 GPIO48 的 RGB 灯。GPIO47/GPIO48 改为 **I2C Slave** 接口，并加了上拉电阻。设计想法是用 GPIO10 模拟电量信号给米家温湿度计供电来显示电量，温度与湿度（可以替换为比如主板温度）通过 I2C Slave 发送给米家温湿度计，从而接入米家智能家居生态。
-v2 doesn't use a development board, so there's no GPIO48 RGB LED. GPIO47/GPIO48 are changed to **I2C Slave** interface with pull-up resistors. The design idea is to use GPIO10 to simulate battery level signal for the Xiaomi monitor to display SOC, while temperature and humidity (replacable with e.g. board temperature) are sent via I2C Slave to the Xiaomi monitor, integrating into the Xiaomi smart home ecosystem.
+v2 没有使用开发板，因此没有 GPIO48 的 RGB 灯。GPIO47/GPIO48 改为 **I2C Slave** 接口，并加了上拉电阻；GPIO10 用于米家温湿度计供电控制。固件通过 `src/XiaomiSensorBridge.*` 模拟 SHTC3 温湿度传感器从机，向米家温湿度计上报电池温度（温度字段）与 SOC（湿度字段）。新板由 `detectBoardRevision()` 通过 GPIO47 的上下拉状态自动识别，旧板仍使用 GPIO48 的 RGB 灯。
+v2 doesn't use a development board, so there's no GPIO48 RGB LED. GPIO47/GPIO48 are changed to a **I2C Slave** interface with pull-up resistors; GPIO10 controls power to the Xiaomi monitor. `src/XiaomiSensorBridge.*` emulates an SHTC3 slave, reporting battery temperature (temperature field) and SOC (humidity field) to the Xiaomi monitor. `detectBoardRevision()` detects new boards from the pull-up/pull-down state of GPIO47; legacy boards keep the GPIO48 RGB LED.
 
-当然，你也可以不用这个功能。米家温湿度计拆下来的传感器没有用了，可以焊在板子预留的焊盘上（代码还没写，回头加上）。到时候是不是可以不用焊接 CN6 以及环境温度 NTC 电阻，用这个替代？
-Of course, you can choose not to use this feature. The sensor removed from the Xiaomi monitor can be soldered to the reserved pads on the board (code not yet written, will be added later). Could this replace soldering CN6 and the ambient temperature NTC resistor?
+当然，你也可以不用这个功能。米家温湿度计拆下来的传感器可以焊在板子预留的焊盘上，用于替代 CN6 与环境温度 NTC 电阻（该硬件改法尚无对应固件逻辑）。现在固件已原生支持 MiBeacon 蓝牙广播直连米家（伪装领普温湿度计 KS2，见[功能特性](#功能特性)），此 I2C 桥接方案作为旧方案保留，不再推荐。
+Of course, you can choose not to use this feature. The sensor removed from the Xiaomi monitor can be soldered to the reserved pads to replace CN6 and the ambient NTC resistor (no dedicated firmware logic for this hardware variant). The firmware now natively supports direct Mi Home integration via MiBeacon BLE advertising (spoofed Linptech KS2, see [Features](#features)); this I2C bridge is kept as a legacy solution and is no longer recommended.
 
 CN6 位置也可以直接把插件 NTC 电阻焊上去，不用那个插座。
 The CN6 position can also directly accept a through-hole NTC resistor soldered in place, without using the socket.
 
-> v2 的外壳还没做，代码持续调试升级中，外壳后续做好了再更新。
-> v2 enclosure not yet designed; code is continuously being debugged and updated; enclosure will be added later.
+> 3D 打印外壳文件位于 `hardware/ups外壳.*`（STL/SKP/DXF/DAE/3DS），按贴片电路板设计。
+> 3D printed enclosure files are in `hardware/ups外壳.*` (STL/SKP/DXF/DAE/3DS), designed for the SMT board.
 
 ### 首次下载程序
 ### First-Time Programming
@@ -110,17 +121,11 @@ The CN6 position can also directly accept a through-hole NTC resistor soldered i
 启动时按住 **BOOT** 按键（从上到下第二个按钮），再按第三个按钮 **REBOOT**，即可进入下载模式。之后都可以直接通过网页 OTA 更新。
 Hold the **BOOT** button (second button from top) during startup, then press the third button **REBOOT** to enter download mode. After that, updates can be done directly via web OTA.
 
-从上往下，v1版本的按键依次是：**电池的激活按键，网络与配置重置按键**
-
-v2版本的按键依次是：**电池的激活按键，esp32s3的boot引导按键，esp32s3的reset按键，网络与配置的重置按键**
-
-led灯从左往右依次为：**ACpower，充电，放电，wifi指示（红色表示未连接，绿色表示已连接wifi）**
-
-### **焊接提示**
+### 焊接提示
 ### Soldering Tips
 
-焊接板子时，**LDO 5V→3.3V 先不要焊**，先确认 5V 供电正常后再焊上去，以免一波带走芯片。
-When soldering the board, **do not solder the LDO 5V→3.3V first** — verify 5V power is normal before soldering it to avoid damaging the chip.
+焊接板子时，**LDO 5V→3.3V 先不要焊**，先确认 5V 供电正常后再焊上去，以免 5V 异常时损坏 3.3V 后级芯片。
+When soldering the board, **do not solder the LDO 5V→3.3V first** — verify 5V power before soldering it to avoid damaging downstream 3.3V chips.
 
 ## 硬件
 ## Hardware
@@ -171,7 +176,7 @@ v1 uses the **ESP32-S3 N16R8** development board (16MB Flash / 8MB PSRAM). **Ver
 If possible, **directly spot-weld battery packs** — this provides the lowest contact resistance and highest reliability.
 
 如果使用电池夹，建议如下：
-If using battery holders, recommendations如下:
+If using battery holders, the recommendations are as follows:
 
 | 类型 | 材质 | 优缺点 |
 | Type | Material | Pros/Cons |
@@ -210,8 +215,8 @@ Recommended: [SMT copper spring](https://item.taobao.com/item.htm?id=83370107462
 - **v1 Wire Jumper** — An additional wire must be soldered between the battery positive terminal and the R010 sense resistor below to supplement conductivity — the backside PCB trace capacity is insufficient
 - PCB 设计文件位于 `hardware/` 目录（EasyEDA Pro 格式），v2 设计文件在 `hardware/v2/`
 - PCB design files are in the `hardware/` directory (EasyEDA Pro format), v2 design files in `hardware/v2/`
-- 3D 打印外壳基于贴片电路板设计，可直接打印使用（文件后续上传）
-- 3D printed enclosure is designed for the SMT board, can be directly printed (files to be uploaded later)
+- 3D 打印外壳基于贴片电路板设计，文件位于 `hardware/ups外壳.stl` 等格式
+- 3D printed enclosure is designed for the SMT board; files available in `hardware/ups外壳.stl` and other formats
 
 ### 引脚定义
 ### Pin Definitions
@@ -247,7 +252,11 @@ Recommended: [SMT copper spring](https://item.taobao.com/item.htm?id=83370107462
 | DISCHARGING_LED | 40 | 放电指示灯 / Discharging indicator |
 | WIFI_FAIL_LED | 39 | WiFi 连接失败 / WiFi connection failed |
 | WIFI_OK_LED | 38 | WiFi 连接成功 / WiFi connection OK |
-| RGB_LED | 48 | WS2812B 可编程 RGB（仅 v1，v2 改为 I2C Slave） / WS2812B programmable RGB (v1 only, v2 changed to I2C Slave) |
+| RGB_LED | 48 | WS2812B 可编程 RGB（仅旧板，新板与 I2C Slave 复用） / WS2812B programmable RGB (legacy boards only, shared with I2C Slave on new boards) |
+| **米家传感器桥接（新板） / Xiaomi Sensor Bridge (new boards)** | | |
+| XIAOMI_SDA | 47 | I2C Slave 数据线（带外部上拉） / I2C Slave data line (external pull-up) |
+| XIAOMI_SCL | 48 | I2C Slave 时钟线（与 RGB_LED 复用，带外部上拉） / I2C Slave clock line (shared with RGB_LED, external pull-up) |
+| XIAOMI_POWER | 10 | 米家传感器供电控制 / Xiaomi sensor power control |
 | **控制 / Control** | | |
 | BUZZER | 18 | 蜂鸣器 / Buzzer |
 | RESET_BTN | 17 | 重置按键（长按 2.5s+ 恢复出厂） / Reset button (hold 2.5s+ for factory reset) |
@@ -278,16 +287,22 @@ Recommended: [SMT copper spring](https://item.taobao.com/item.htm?id=83370107462
 | esp_task_wdt | 看门狗定时器 / Watchdog timer |
 | **AsyncMQTT_ESP32** | MQTT 客户端（作者 khoih-prog，**请务必安装此版本**） / MQTT client (by khoih-prog, **must install this version**) |
 
+其余依赖（`Wire`、`SPIFFS`、`WiFi`、`HTTPClient`、`WiFiClientSecure`、`BLE`、`USB`/`USBHID`、`Update`、`Ticker`、`esp_task_wdt`、`esp_heap_caps` 等）随 ESP32 开发板包提供。
+All other dependencies (`Wire`, `SPIFFS`, `WiFi`, `HTTPClient`, `WiFiClientSecure`, `BLE`, `USB`/`USBHID`, `Update`, `Ticker`, `esp_task_wdt`, `esp_heap_caps`, etc.) ship with the ESP32 board package.
+
 > **注意**：MQTT 库请安装 **AsyncMQTT_ESP32**（作者 khoih-prog），不要安装其他 MQTT 库，API 不兼容。
 > **Note**: For MQTT, install **AsyncMQTT_ESP32** (by khoih-prog) — do not install other MQTT libraries, as the API is incompatible.
+
+> **BLE 补丁（使用米家蓝牙广播时必需）**：esp32 Arduino core 3.3.11 的 `BLEDevice::deinit()` 存在 GATT 对象树泄漏，会使 BLE 栈潮汐制持续泄漏内部 RAM。请应用 `patches/ble_core_leak_fix/ble_core_leak_fix.diff`，说明见 `patches/ble_core_leak_fix/README.md`；core 版本升级后需重新应用。
+> **BLE patch (required for Mi Home BLE advertising)**: `BLEDevice::deinit()` in esp32 Arduino core 3.3.11 leaks the GATT object tree, so duty-cycling the BLE stack leaks internal RAM every cycle. Apply `patches/ble_core_leak_fix/ble_core_leak_fix.diff` (see `patches/ble_core_leak_fix/README.md`); re-apply after any core upgrade.
 
 ### 编译烧录
 ### Compile and Flash
 
-1. 用 Arduino IDE 打开项目根目录的 `sketch_jan14a.ino`
-1. Open `sketch_jan14a.ino` in the project root with Arduino IDE
-2. 选择开发板：ESP32-S3 Dev Module，并按如下配置：
-2. Select board: ESP32-S3 Dev Module, with the following configuration:
+1. 将 `sketch_jan14a.ino`、`partitions.csv` 与整个 `src/` 目录同步到 Arduino sketchbook 下的 `sketch_jan14a/` 目录，再用 Arduino IDE 打开该 sketch（命令行编译时同样以该目录为 sketch 路径）
+1. Copy `sketch_jan14a.ino`, `partitions.csv`, and the entire `src/` directory into `sketch_jan14a/` under your Arduino sketchbook, then open that sketch in Arduino IDE (command-line builds use the same sketch path)
+2. 选择开发板：ESP32-S3 Dev Module，并按如下配置（ESP32 core 3.3.11）：
+2. Select board: ESP32-S3 Dev Module, with the following configuration (ESP32 core 3.3.11):
 
    | 选项 | 值 |
    | Option | Value |
@@ -299,14 +314,18 @@ Recommended: [SMT copper spring](https://item.taobao.com/item.htm?id=83370107462
    | PSRAM | **OPI PSRAM** |
    | USB Mode | **USB-OTG** |
 
-3. 编译并烧录
-3. Compile and flash
+3. 编译并烧录。使用 arduino-cli 时可按下列参数指定 FQBN，并用 `--output-dir` 固定固件输出目录；OTA 前核对 `.bin` 时间戳，避免刷入旧固件：
+3. Compile and flash. With arduino-cli, use the FQBN below and set `--output-dir` for a deterministic output path; check the `.bin` timestamp before OTA to avoid flashing a stale image:
+
+```bash
+arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=default,FlashMode=qio,FlashSize=16M,PartitionScheme=custom,PSRAM=opi,USBMode=default" --output-dir <output-dir> <sketchbook>/sketch_jan14a
+```
 
 ### OTA 更新
 ### OTA Update
 
-系统运行后，访问 `http://<设备IP>/update`，拖拽固件文件即可在线升级。固件需包含签名校验头。
-After the system is running, visit `http://<device-IP>/update` and drag-drop the firmware file for online upgrade. Firmware must include a signature verification header.
+系统运行后，在 Web 仪表盘的固件升级面板拖拽上传 `.bin` 固件，对应接口为 `POST /firmware`（`/update` 与 `/config` 会重定向至根页面）。上传需要 Web 登录认证，固件须包含标识前缀 `SIG:OPENUPS-ESP32S3:VER:<版本号>` 且版本号不低于 `1.0.0`；校验通过后采用双分区升级。上传期间会主动释放 BLE 栈内存并保存全部模块数据。
+After the system is running, drag-drop the `.bin` firmware in the Firmware Update panel of the web dashboard (`POST /firmware`; `/update` and `/config` redirect to `/`). Upload requires web authentication, and the image must contain the identifier prefix `SIG:OPENUPS-ESP32S3:VER:<version>` with version >= `1.0.0`; dual-partition OTA is used after verification. The BLE stack is released and all module data is saved before flashing.
 
 ## 首次使用
 ## First Use
@@ -346,17 +365,17 @@ After the system is running, visit `http://<device-IP>/update` and drag-drop the
 刷机后首次启动（NVS 无配置时），系统自动进入配置模式：
 On first boot after flashing (when NVS has no config), the system automatically enters configuration mode:
 
-1. 搜索并连接 WiFi 热点 **`OpenUPS-esp32`**（密码：`12345678`）
-1. Search and connect to WiFi hotspot **`OpenUPS-esp32`** (password: `12345678`)
+1. 搜索并连接 WiFi 热点 **`OpenUPS-XXXX`**（`XXXX` 为设备随机标识，默认密码 `12345678`）
+1. Search and connect to WiFi hotspot **`OpenUPS-XXXX`** (`XXXX` is a random device identifier; default password `12345678`)
 2. 浏览器访问 `http://192.168.4.1` 进入配置向导
 2. Visit `http://192.168.4.1` in browser to enter configuration wizard
-3. 按向导依次配置：WiFi → 网络 → 电池参数 → 硬件 → MQTT（可选）
-3. Follow the wizard: WiFi → Network → Battery parameters → Hardware → MQTT (optional)
-4. 配置完成后系统自动重启，连接到你配置的 WiFi 网络
-4. After configuration, system auto-restarts and connects to your configured WiFi network
+3. 按向导依次配置：WiFi → 网络 → 电池参数（含化学类型 NCM/LFP）→ 硬件 → MQTT（可选）
+3. Follow the wizard: WiFi → Network → Battery parameters (including NCM/LFP chemistry) → Hardware → MQTT (optional)
+4. 配置完成后系统自动重启，连接到你配置的 WiFi 网络；首次进入正常模式时需设置 Web 管理口令，之后访问设备 IP 需登录
+4. After configuration, system auto-restarts and connects to your configured WiFi network; set the web admin password on first entry to normal mode, then log in when accessing the device IP
 
-> WiFi 热点密码可在代码中自行修改。如果需要重新进入配置模式，开机时**持续按住 SW_reset** 即可。
-> WiFi hotspot password can be modified in code. To re-enter configuration mode, **hold SW_reset during startup**.
+> WiFi 热点默认密码定义在 `src/WiFiManager.h`，公开部署前建议修改。如果需要重新进入配置模式，开机时**持续按住 SW_reset** 即可。
+> The default WiFi hotspot password is defined in `src/WiFiManager.h` and should be changed before public deployment. To re-enter configuration mode, **hold SW_reset during startup**.
 
 ### 3. 电池保护参数配置
 ### 3. Battery Protection Parameters
@@ -403,29 +422,49 @@ After the system is running, visit the device IP in a browser to view the dashbo
 - **BMS Status** — Detailed battery info, cell voltage statistics, BQ76920 register dump
 - **电源状态** — 输入/输出功率、充电控制状态、BQ24780S/BQ24800 寄存器转储
 - **Power Status** — Input/output power, charge control status, BQ24780S/BQ24800 register dump
-- **系统配置** — WiFi、BMS 参数、充放电管理、定时充电窗口、硬件控制
-- **System Config** — WiFi, BMS parameters, charge/discharge management, scheduled charging windows, hardware control
+- **系统配置** — WiFi、网络、BMS 参数与化学类型、充放电管理、定时充电窗口、硬件控制、米家蓝牙广播与传感器桥接（配对窗、解绑）
+- **System Config** — WiFi, network, BMS parameters and chemistry, charge/discharge management, scheduled charging windows, hardware control, Mi Home BLE beacon and sensor bridge (pairing window, unbind)
+- **Webhook 告警** — 自定义端点、32 条预置模板、值/状态触发器、异步测试与投递统计
+- **Webhook Alerts** — Custom endpoints, 32 preset templates, value/state triggers, async test, and delivery statistics
 - **ADC 校准** — 各 ADC 通道独立校准系数
 - **ADC Calibration** — Independent calibration coefficients for each ADC channel
+- **日志与诊断** — 按日日志文件查看与清理、崩溃环形缓冲、堆与 BLE/WiFi 共存状态、语言切换
+- **Logs and Diagnostics** — Daily log viewing and cleanup, crash ring buffer, heap and BLE/WiFi coexistence status, language switch
 - **固件升级** — OTA 在线更新
 - **Firmware Update** — OTA online update
 
 ## API 接口
 ## API Endpoints
 
+除 `/`、`/metrics` 与 `/api/auth/login`、`/api/auth/setup` 外，下列接口均需 Web 登录认证（Cookie 会话或 Basic Auth）。
+All endpoints below require web authentication (Cookie session or Basic Auth), except `/`, `/metrics`, `/api/auth/login`, and `/api/auth/setup`.
+
 | 端点 | 方法 | 说明 |
 | Endpoint | Method | Description |
 |---|---|---|
-| `/` | GET | Web 仪表盘 / Web dashboard |
+| `/` | GET | Web 仪表盘（`/config`、`/update` 重定向至此） / Web dashboard (`/config` and `/update` redirect here) |
 | `/api/status` | GET | 系统状态 JSON / System status JSON |
 | `/api/bms` | GET | BMS 数据 JSON / BMS data JSON |
 | `/api/power` | GET | 电源数据 JSON / Power data JSON |
-| `/metrics` | GET | Prometheus 文本格式指标 / Prometheus text format metrics |
+| `/metrics` | GET | Prometheus 文本格式指标（免认证） / Prometheus text format metrics (no auth) |
+| `/api/auth/login`, `/api/auth/setup`, `/api/auth/change`, `/api/auth/logout` | POST | 登录、首次设置密码、修改密码、登出 / Login, initial password setup, password change, logout |
 | `/api/calibration` | GET/POST | ADC 校准读写 / ADC calibration read/write |
+| `/api/set-lang` | POST | 切换 Web 界面语言（zh/en） / Switch web UI language (zh/en) |
+| `/api/webhook/presets` | GET | 获取预置告警模板 / List webhook alert presets |
+| `/api/webhook` | GET/POST | Webhook 端点与触发器配置读写 / Webhook endpoints and triggers read/write |
+| `/api/webhook/test`, `/api/webhook/test-result` | POST/GET | 异步测试投递与结果轮询 / Async test delivery and result polling |
+| `/api/miot/pair`, `/api/miot/unbind` | POST | 开启米家配对窗（120 秒）、解绑身份 / Open Mi Home pairing window (120 s), unbind identity |
+| `/api/diag`, `/api/diag/auth`, `/api/diag/authlog` | GET | 堆与 BLE/WiFi 共存诊断、认证链路记录 / Heap and BLE/WiFi coexistence diagnostics, auth trace |
+| `/api/crash` | GET | 崩溃环形缓冲报告（跨复位保留） / Crash ring buffer report (retained across resets) |
+| `/api/raw-files`, `/api/raw-file`, `/api/log-files`, `/api/log-file` | GET | SPIFFS 原始采样与日志文件列表/下载 / SPIFFS raw sample and log file listing/download |
+| `/api/log-delete`, `/api/log-clear` | POST | 删除单个日志或清空全部日志（需 `DEBUG_MODE`） / Delete one log or clear all logs (requires `DEBUG_MODE`) |
 | `/save` | POST | 保存配置 / Save configuration |
 | `/firmware` | POST | OTA 固件上传 / OTA firmware upload |
 | `/bms/shipmode` | POST | 进入 BMS 运输模式 / Enter BMS ship mode |
-| `/ws` | WebSocket | 实时数据推送（3s 间隔） / Real-time data push (3s interval) |
+| `/bms/reset-data` | POST | 重置 BMS 统计数据 / Reset BMS statistical data |
+| `/api/restart` | POST | 重启设备 / Restart device |
+| `/api/clear-tips` | POST | 清除前端提示 / Clear UI tips |
+| `/ws` | WebSocket | 状态订阅；客户端每 3 秒发送 `get`，服务端至少间隔 1 秒响应 / Status channel; client sends `get` every 3 s, server responds with >=1 s spacing |
 
 ## 架构概览
 ## Architecture Overview
@@ -452,8 +491,12 @@ After the system is running, visit the device IP in a browser to view the dashbo
 **额外服务：**
 **Additional Services:**
 - **UPS HID Service** — USB HID 协议，主机识别为标准 UPS / USB HID protocol, host recognizes as standard UPS
-- **MQTT Service** — Home Assistant 自动发现 + TLS 支持 / Home Assistant auto-discovery + TLS support
-- **ConfigManager** — NVS Flash 持久化所有配置 / NVS Flash persistent configuration storage
+- **MQTT Service** — Home Assistant 自动发现 + 指数退避重连 / Home Assistant auto-discovery with exponential reconnect backoff
+- **WebhookManager** — 后台告警投递、预置模板、触发/解除生命周期与 HTTPS 校验 / Background alert delivery, presets, trigger/resolve lifecycle, HTTPS verification
+- **XiaomiBeaconBridge / XiaomiSensorBridge** — MiBeacon v5 加密广播与 SHTC3 I2C Slave 模拟 / MiBeacon v5 encrypted advertising and SHTC3 I2C slave emulation
+- **ConfigManager** — NVS 双槽 CRC32 快照、原子提交与变更分类 / Dual-slot CRC32 NVS snapshots, atomic commit, change classification
+- **CrashRing / DebugLogger** — RTC 内存崩溃记录与 SPIFFS 文件日志 / RTC-memory crash records and SPIFFS file logging
+- **Web Auth / i18n** — 会话与 Basic Auth 认证、中英文语言包 / Session and Basic Auth login, Chinese/English i18n
 
 ## 分区布局
 ## Partition Layout
@@ -474,36 +517,57 @@ After the system is running, visit the device IP in a browser to view the dashbo
 ```
 ├── sketch_jan14a.ino              # 主程序入口 / Main program entry
 ├── partitions.csv                 # 分区表 / Partition table
+├── AGENTS.md                      # 编译与板级配置说明 / Build and board configuration notes
+├── aboutme.md                     # 早期设计说明 / Early design notes
+├── .gitignore                     # 本地产物忽略规则 / Local build artifact ignore rules
 ├── src/
 │   ├── bq24780s.h/.cpp            # BQ24780S/BQ24800 充电芯片驱动 / BQ24780S/BQ24800 charger driver
 │   ├── bq76920.h/.cpp             # BQ76920 电池监控驱动 / BQ76920 battery monitor driver
 │   ├── i2c_interface.h/.cpp       # I2C 通信（含 CRC） / I2C communication (with CRC)
 │   ├── pins_config.h              # 引脚定义 / Pin definitions
 │   ├── data_structures.h          # 数据结构定义 / Data structure definitions
+│   ├── battery_chemistry.h        # 电池化学类型定义（NCM/LFP） / Battery chemistry definitions (NCM/LFP)
 │   ├── hardware_interface.h/.cpp  # GPIO/ADC/LED/蜂鸣器/按键 / GPIO/ADC/LED/buzzer/button
-│   ├── bms.h/.cpp                 # 电池管理系统 / Battery management system
+│   ├── bms.h/.cpp                 # BMS 基类与工厂 / BMS base class and factory
+│   ├── bms_ncm.h/.cpp             # 三元锂 BMS 实现 / NCM BMS implementation
+│   ├── bms_lfp.h/.cpp             # 磷酸铁锂 BMS 实现 / LFP BMS implementation
 │   ├── power_management.h/.cpp    # 充放电管理 / Charge/discharge management
+│   ├── work_schedule.h            # 任务调度闸门与 Webhook 积压队列 / Task scheduling gates and Webhook backlog
 │   ├── system_management.h/.cpp   # 系统状态机 / System state machine
 │   ├── config_manager.h/.cpp      # NVS 配置管理 / NVS configuration management
-│   ├── web_server.h/.cpp          # HTTP/WebSocket/Prometheus/OTA
+│   ├── web_server.h/.cpp          # HTTP/WebSocket/Prometheus/OTA/认证 / HTTP/WebSocket/Prometheus/OTA/auth
 │   ├── WiFiManager.h/.cpp         # WiFi 管理 / WiFi management
 │   ├── event_bus.h                # 事件总线 / Event bus
 │   ├── event_types.h              # 事件类型定义 / Event type definitions
 │   ├── ups_hid_service.h/.cpp     # USB HID UPS 服务 / USB HID UPS service
 │   ├── mqtt_service.h/.cpp        # MQTT + HA 自动发现 / MQTT + HA auto-discovery
+│   ├── webhook_manager.h/.cpp     # Webhook 告警投递 / Webhook alert delivery
+│   ├── webhook_presets.h/.cpp     # Webhook 预置告警模板 / Webhook alert presets
+│   ├── webhook_types.h            # Webhook 数据类型 / Webhook data types
+│   ├── crash_ring.h/.cpp          # 崩溃环形缓冲 / Crash ring buffer
+│   ├── debug.h/.cpp               # 调试日志（含文件日志） / Debug logging (including file log)
+│   ├── i18n.h/.cpp                # 中英文语言包切换 / Chinese/English i18n
+│   ├── i18n_strings_zh.h          # 中文文案 / Chinese strings
+│   ├── i18n_strings_en.h          # 英文文案 / English strings
 │   ├── time_utils.h/.cpp          # NTP 时间管理 / NTP time management
 │   ├── utils.h/.cpp               # 工具函数 / Utility functions
-│   ├── debug.h/.cpp               # 调试日志输出 / Debug log output
+│   ├── shtc3.h/.cpp               # SHTC3 温湿度传感器驱动 / SHTC3 sensor driver
 │   ├── SHTC3_Simulator.h/.cpp     # SHTC3 温湿度传感器模拟（I2C Slave） / SHTC3 sensor simulation (I2C Slave)
 │   ├── XiaomiSensorBridge.h/.cpp  # 米家温湿度计数据桥接 / Xiaomi sensor data bridge
+│   ├── XiaomiBeaconBridge.h/.cpp  # 米家 MiBeacon 广播伪装（领普温湿度计 KS2） / Mi Home MiBeacon spoofing (Linptech KS2)
+│   ├── miot/                      # MiBeacon v5 认证与广播协议栈（可移植 C + ESP32 端口） / MiBeacon v5 auth & beacon protocol stack (portable C + ESP32 port)
 │   └── templates/                 # Web UI 模板 / Web UI templates
 │       ├── html_templates.h       # HTML 页面结构 / HTML page structure
 │       ├── css_templates.h        # 样式表 / Stylesheet
 │       ├── js_templates.h         # JavaScript 逻辑 / JavaScript logic
-│       └── page_templates.h       # 页面模板片段 / Page template fragments
+│       ├── page_templates.h       # 页面模板片段 / Page template fragments
+│       └── auth_templates.h       # 登录页面模板 / Login page template
 ├── hardware/
 │   ├── openups_hardware.epro2     # 硬件工程文件(v1) / Hardware project file (v1)
 │   ├── openups_gerber.zip         # Gerber 生产文件 / Gerber production files
+│   ├── 原理图.pdf / PCB.pdf        # v1 原理图与 PCB 图 / v1 schematic and PCB layout
+│   ├── ups外壳.stl 等              # 3D 打印外壳（stl/skp/dxf/dae/3ds） / 3D printed enclosure files
+│   ├── ups_backup/                # 历史工程备份 / Historical project backups
 │   └── v2/                        # v2 版本硬件文件 / v2 hardware files
 │       ├── openups_all.epro2      # v2 硬件工程文件 / v2 hardware project file
 │       ├── openups_v2_原理图.pdf   # v2 原理图 / v2 schematic
@@ -511,29 +575,31 @@ After the system is running, visit the device IP in a browser to view the dashbo
 │       ├── Gerber_4层非开发板版本_openups.zip  # v2 Gerber 生产文件 / v2 Gerber production files
 │       ├── BOM_4层非开发板版本_openups.xlsx    # v2 物料清单 / v2 Bill of Materials
 │       └── readme.txt             # v2 版本说明 / v2 version notes
-└── doc/                           # 芯片寄存器文档 / Chip register documentation
-    ├── bq24780s.pdf               # BQ24780S 数据手册 / BQ24780S datasheet
-    ├── bq24780s寄存器解释.md       # BQ24780S 寄存器说明 / BQ24780S register guide
-    ├── bq24800.pdf                # BQ24800 数据手册 / BQ24800 datasheet
-    ├── bq24800寄存器解释.md        # BQ24800 寄存器说明 / BQ24800 register guide
-    ├── bq76920.pdf                # BQ76920 数据手册 / BQ76920 datasheet
-    ├── bq76920寄存器解释.md        # BQ76920 寄存器说明 / BQ76920 register guide
-    ├── Datasheet_SHTC3.pdf        # SHTC3 温湿度传感器数据手册 / SHTC3 datasheet
-    ├── iso1540.pdf                # ISO1540 I2C 隔离芯片数据手册 / ISO1540 datasheet
-    └── iso1640.pdf                # ISO1640 I2C 隔离芯片数据手册 / ISO1640 datasheet
+├── doc/                           # 芯片手册与寄存器文档 / Chip datasheets and register guides
+├── docs/                          # 设计审查、LFP 移植与 Webhook 预置文档 / Reviews, LFP porting, Webhook preset docs
+│   └── tools/                     # OCV 表校准与日志分析脚本 / OCV calibration and log analysis scripts
+├── patches/                       # ESP32 core BLE 内存泄漏修复补丁 / ESP32 core BLE leak fix patch
+└── tests/                         # 自动化测试脚本 / Automated test scripts
 ```
+
+> `build/` 与 `firmware/` 为本地构建产物目录，已由 `.gitignore` 忽略，不属于发布内容。
+> `build/` and `firmware/` are local build output directories excluded by `.gitignore`.
 
 ## 已知限制
 ## Known Limitations
 
-- 代码目前处于**测试版本**，部分功能尚未完善
-- Code is currently in **beta**, some features are not yet complete
-- **暂时只支持三元锂电池（NCM/NCA）**，磷酸铁锂电池（LiFePO4）需要自行修改 `src/bms.h` 中的电压阈值与 SOC-OCV 电量对应表
-- **Currently only supports ternary lithium (NCM/NCA)** — LiFePO4 requires manual modification of voltage thresholds and SOC-OCV lookup table in `src/bms.h`
+- 当前固件版本为 **1.5.16**，仍处于持续开发阶段
+- Current firmware version is **1.5.16**; development is ongoing
+- **支持 NCM（默认）与 LiFePO4**：LFP 首次使用需要满电/空电锚点校准，锚点之间不进行 SOH 学习；切换化学类型会清除已学习的电池数据并重启设备
+- **Both NCM (default) and LiFePO4 are supported**: LFP requires full/empty anchor calibration on first use and performs no SOH learning between anchors; changing chemistry clears learned battery data and restarts the device
+- SOC 计算首次使用需要一次完整充放电循环（或满电/空电锚点）进行校准
+- SOC calculation requires one full charge/discharge cycle (or full/empty anchor) for calibration on first use
+- SPIFFS 挂载失败时不会自动格式化已有分区，Webhook 与文件日志功能依赖 SPIFFS；恢复出厂确认后可重新格式化
+- SPIFFS mount failure does not auto-format existing data; Webhook and file logging require SPIFFS, which can be reformatted after factory-reset confirmation
 - 硬件设计基于 EasyEDA Pro，暂无 KiCad 版本
 - Hardware design is based on EasyEDA Pro, no KiCad version yet
-- SOC 计算在电池首次使用时需要一次完整充放电循环进行校准
-- SOC calculation requires one full charge/discharge cycle for calibration on first use
+- WiFi AP 默认密码定义在 `src/WiFiManager.h`，公开部署前应修改；Web 管理口令在首次进入正常模式时设置
+- The default WiFi AP password is defined in `src/WiFiManager.h` and should be changed before public deployment; the web login password is set on first entry to normal mode
 
 ## 安全提示
 ## Safety Notice
@@ -598,6 +664,9 @@ In no particular order — all great companies!
 
 感谢 **嘉立创 EDA** 和 **嘉立创集团**。没有这样免费的软件、免费的打板、方便的器件购买，是无法低成本完成这件事情的。整个过程除去时间成本（这是乐趣，不能算成本）外，其实也才几百元。无法想象。感谢中国的产业链！
 Thanks to **EasyEDA** and **JLCPCB Group**. Without free software, free PCB fabrication, and convenient component purchasing, this could not have been done at low cost. Excluding time cost (which is fun and doesn't count), the total was only a few hundred RMB. Unbelievable. Thanks to China's manufacturing ecosystem!
+
+米家接入功能（`src/miot/` 协议栈与 `XiaomiBeaconBridge` 胶水层）移植自开源项目 **[miot-ble-sdk](https://github.com/haohaozi328-arch/miot-ble-sdk)**——一套纯 C 的 MiBeacon v5 / MIoT BLE Spec v2 设备端 SDK，以 44 台真机验证的设备档案著称。本项目使用的领普 KS2（KS2BB）档案（含对象号、按键事件帧格式）即来自该项目的 `esp32/ks2_adv` 工程。感谢作者把米家蓝牙伪装协议从"黑魔法"变成了可读的文档和代码。
+The Mi Home integration (`src/miot/` protocol stack and the `XiaomiBeaconBridge` glue layer) is ported from **[miot-ble-sdk](https://github.com/haohaozi328-arch/miot-ble-sdk)** — a pure-C device-side SDK for MiBeacon v5 / MIoT BLE Spec v2, known for its 44 real-device-verified profiles. The Linptech KS2 (KS2BB) profile used here (object IDs, button-event frame formats) comes from its `esp32/ks2_adv` project. Thanks to the author for turning Mi Home BLE spoofing from black magic into readable docs and code.
 
 AI 时代，人人都是高级程序员。
 In the AI era, everyone is a senior programmer.

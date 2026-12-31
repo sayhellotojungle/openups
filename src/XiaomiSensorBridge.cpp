@@ -16,8 +16,6 @@ void XiaomiSensorBridge::setConfig(Configuration* config) {
 }
 
 bool XiaomiSensorBridge::begin() {
-    DBG.println(F("XiaomiBridge: Initializing..."));
-
     shtc3_.setValues(20.0f, 70.0f);
     shtc3_.begin(slaveWire_, XIAOMI_SDA_PIN, XIAOMI_SCL_PIN);
 

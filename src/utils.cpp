@@ -15,9 +15,10 @@
  * @param hardware_version 输出缓冲区：硬件版本号
  * @param hw_len 硬件版本缓冲区长度
  */
-void Utils::parseFirmwareVersion(const char* versionTag, 
-                                 char* firmware_version, size_t fw_len,
-                                 char* hardware_version, size_t hw_len) {
+void Utils::parseFirmwareVersion(const char* versionTag,
+                                  char* firmware_version, size_t fw_len,
+                                  char* hardware_version, size_t hw_len) {
+    if (fw_len == 0 || hw_len == 0) return;  // 防 size_t 下溢（fw_len - 1）
     if (versionTag == nullptr || strlen(versionTag) == 0) {
         strncpy(firmware_version, "UNKNOWN", fw_len - 1);
         firmware_version[fw_len - 1] = '\0';

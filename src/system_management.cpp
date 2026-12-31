@@ -22,13 +22,20 @@
 #include "ups_hid_service.h"
 #include "mqtt_service.h"
 #include "XiaomiSensorBridge.h"
+#include "XiaomiBeaconBridge.h"
 #include "shtc3.h"
 #include "utils.h"
 #include "debug.h"
+#include "crash_ring.h"
 #include <WiFi.h>
 #include <SPIFFS.h>
+#include <esp_heap_caps.h>
+#include "work_schedule.h"
+#include <new>
+#include <esp_timer.h>
 
 extern WebhookManager* webhookManager;
+extern bool g_spiffs_available;
 #include <math.h>
 #include "time_utils.h"
 
@@ -51,7 +58,8 @@ SystemManagement::SystemManagement(
     UPS_HID_Service* upsHid,
     MQTTService* mqtt,
     XiaomiSensorBridge* xiaomi,
-    SHTC3* shtc
+    SHTC3* shtc,
+    XiaomiBeaconBridge* miotBeacon
 ) : hardware(&hw)
     , bms(battery)
     , powerManagement(pm)
@@ -59,16 +67,17 @@ SystemManagement::SystemManagement(
     , upsHidService(upsHid)
     , mqttService(mqtt)
     , xiaomiBridge(xiaomi)
+    , miotBeacon(miotBeacon)
     , shtc3(shtc)
     , currentState(SYS_STATE_INIT)
     , previousState(SYS_STATE_INIT)
+    , pendingState_(SYS_STATE_INIT)
+    , pendingSince_(0)
     , systemInitialized(false)
     , isShutdownRequested(false)
-    , millisOverflowCount(0)
     , lastStateChangeTime(0)
     , lastStatusUpdateTime(0)
     , lastIndicatorUpdateTime(0)
-    , lastMillisValue(0)
     , criticalRecoveryCounter_(0)
     , delayedStartTime_(0)
     , delayedStartDelay_(5000)  // 默认延迟 5 秒
@@ -83,7 +92,6 @@ SystemManagement::SystemManagement(
     , cachedWarningCondition_(false)
     , emergency_discharge_disabled_(false)
     , discharge_buzzer_active_(false)
-    , sc_analysis_task_handle_(nullptr)
     , last_sc_analysis_time_(0) {
     
     // 初始化全局状态黑板
@@ -116,8 +124,6 @@ bool SystemManagement::initialize() {
     DBG.println(F("=== System Management FSM Initializing ==="));
     
     lastStateChangeTime = millis();
-    lastMillisValue = millis();
-    millisOverflowCount = 0;
     criticalRecoveryCounter_ = 0;
     
     // 解析固件版本字符串 "SIG:<PROJECT_NAME>:VER:<VERSION>"
@@ -152,7 +158,10 @@ bool SystemManagement::initialize() {
     EventBus::getInstance().subscribe(EVT_BMS_BALANCING_STOPPED, onBalancingStopped);
 
     hardware->syncInitialState();
-    
+
+    // 充电电压硬上限：防止 LFP 被错误 charge_voltage_limit 灌电
+    syncChargeVoltageHardMax();
+
     // 初始状态转换：从 INIT 状态开始，由 handleStateInit 决定下一步
     transitionToState(SYS_STATE_INIT);
     
@@ -164,17 +173,7 @@ bool SystemManagement::initialize() {
         g_spiffs_mutex = xSemaphoreCreateMutex();
     }
 
-    // 启动自消耗分析任务（低优先级，5分钟后首次执行，之后每24小时）
-    // 栈 8192：SPIFFS 文件操作峰值 ~3KB，留足余量
-    xTaskCreatePinnedToCore(
-        scAnalysisTask,
-        "sc_analysis",
-        8192,
-        this,
-        1,          // 低优先级
-        &sc_analysis_task_handle_,
-        0           // 核心0（主循环通常在核心1）
-    );
+    nextAnalysisMs_ = millis() + 300000;
 
     DBG.println(F("=== System Management FSM Ready ==="));
     return true;
@@ -222,7 +221,34 @@ void SystemManagement::update() {
     executeStateActions();
 
     // 状态循环动作（每个周期执行）
+    static uint32_t workerExit = 0, analysisExit = 0;
+    auto collect = [](std::atomic<uint32_t>& state, std::atomic<uint32_t>& after, uint32_t& since) {
+        if (state != 2) return;
+        if (!since) since = millis();
+        if ((uint32_t)(millis() - since) < 200) return;
+        after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        since = 0;
+        state = 0;
+    };
+    collect(WorkSchedule::worker, WorkSchedule::workerAfter, workerExit);
+    collect(WorkSchedule::analysis, WorkSchedule::analysisAfter, analysisExit);
     onStateLoop();
+
+    const uint32_t now = millis();
+    if ((int32_t)(now - nextAnalysisMs_) >= 0 && WorkSchedule::canStartAnalysis(miotBeacon && miotBeacon->windowActive())) {
+        nextAnalysisMs_ = now + 60000;
+        constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        if (heap_caps_get_free_size(caps) >= 32768 && heap_caps_get_largest_free_block(caps) >= 10240) {
+            WorkSchedule::analysisBefore = heap_caps_get_free_size(caps);
+            WorkSchedule::analysis = 1;
+            if (xTaskCreatePinnedToCore(scAnalysisTask, "sc_analysis", 8192, this, 1, nullptr, 0) == pdPASS) {
+                CrashRing::push(CrashRing::TAG_SC);
+                nextAnalysisMs_ = now + 86400000;
+            } else {
+                WorkSchedule::analysis = 0;
+            }
+        }
+    }
 
 }
 
@@ -231,19 +257,8 @@ void SystemManagement::update() {
 // =============================================================================
 
 void SystemManagement::collectData() {
-    // 更新系统运行时间（正确处理 millis() 溢出，使用秒为单位）
     unsigned long current_time = millis();
-    
-    // 检测 millis() 溢出：如果当前值小于上一次值，说明发生了溢出
-    if (current_time < lastMillisValue) {
-        millisOverflowCount++;
-    }
-    lastMillisValue = current_time;
-    
-    // 计算运行时间（秒）
-    // 每次溢出 = 2^32 ms = 4294967 秒（约49.7天）
-    // uptime = (溢出次数 * 4294967) + (当前millis / 1000)
-    globalState.system.uptime = (millisOverflowCount * 4294967UL) + (current_time / 1000);
+    globalState.system.uptime = (uint32_t)(esp_timer_get_time() / 1000000);
 
     // 检查保护标志（快速响应故障）
     globalState.over_current_protection = (globalState.power.fault_type != POWER_FAULT_NONE);
@@ -335,28 +350,41 @@ SystemManagement::SystemState SystemManagement::decideNextState() {
 // =============================================================================
 
 void SystemManagement::performStateTransition(SystemState nextState) {
-    if (nextState != currentState) {
-        // 防抖检查
-        if (millis() - lastStateChangeTime < STATE_DEBOUNCE_TIME) {
-            return;
-        }
-        
-        SystemState oldState = currentState;
-        
-        // 退出旧状态
-        onStateExit(oldState);
-        
-        // 转换到新状态
-        currentState = nextState;
-        lastStateChangeTime = millis();
-        
-        // 进入新状态
-        onStateEnter(currentState);
-        
-        // 同步 overall_status 到全局状态
-        syncOverallStatus();
-        
+    if (nextState == currentState) {
+        // 目标即当前状态：取消未决候选（瞬态扰动恢复），下次扰动重新计时
+        pendingState_ = SYS_STATE_INIT;
+        return;
     }
+
+    unsigned long now = millis();
+    if (pendingState_ != nextState) {
+        // 新的候选状态：开始防抖计时。
+        // 此前实现仅限制"距上次转换 < 2s 不再转"，首次检测到持续故障时
+        // 会立即跳转（单次采样抖动即可触发状态切换+蜂鸣器/LED 动作）
+        pendingState_ = nextState;
+        pendingSince_ = now;
+        return;
+    }
+
+    if (now - pendingSince_ < STATE_DEBOUNCE_TIME) {
+        return;
+    }
+
+    // 同一目标状态已持续超过防抖时间，执行转换
+    SystemState oldState = currentState;
+
+    // 退出旧状态
+    onStateExit(oldState);
+
+    // 转换到新状态
+    currentState = nextState;
+    lastStateChangeTime = now;
+
+    // 进入新状态
+    onStateEnter(currentState);
+
+    // 同步 overall_status 到全局状态
+    syncOverallStatus();
 }
 
 // =============================================================================
@@ -378,10 +406,16 @@ void SystemManagement::executeStateActions() {
         xiaomiBridge->update(globalState);
     }
 
+    // 米家蓝牙广播 (MiBeacon) 更新
+    if (miotBeacon != nullptr) {
+        miotBeacon->update(globalState);
+    }
+
     // Webhook 触发器求值
     if (webhookManager != nullptr) {
         webhookManager->setFsmState((uint8_t)currentState);
         webhookManager->evaluateTriggers(globalState);
+        webhookManager->service(miotBeacon && miotBeacon->windowActive());
     }
 }
 
@@ -773,8 +807,10 @@ void SystemManagement::checkEmergencyShutdown() {
         if (emergency_discharge_disabled_ && current_soc >= soc_threshold) {
             DBG.printf_P(PSTR("[EmergencyShutdown] AC online + SOC %.1f%% >= %.1f%%, re-enabling BMS discharge\n"),
                            current_soc, soc_threshold);
-            bms->enableDischarge();
-            emergency_discharge_disabled_ = false;
+            // 仅在真正入队成功时清标志；若被紧急关机等安全动作挡住，保留标志下轮重试
+            if (bms->enableDischarge()) {
+                emergency_discharge_disabled_ = false;
+            }
         }
     }
 }
@@ -864,21 +900,31 @@ void SystemManagement::onConfigBmsChanged(EventType type, void* param) {
         DBG.println(F("[SysMgr] ERROR: BMS config param is null"));
         return;
     }
-    
+
     BMS_Config_t* config = static_cast<BMS_Config_t*>(param);
-    
+
     // 空指针检查
     if (systemManager == nullptr || systemManager->bms == nullptr) {
         DBG.println(F("[SysMgr] ERROR: System manager or BMS is null"));
         return;
     }
-    
+
     // 调用 BMS 的 applyNewConfig 方法
     if (!systemManager->bms->applyNewConfig(*config)) {
         DBG.println(F("[SysMgr] ERROR: Failed to apply BMS config"));
         return;
     }
-    
+
+    // 化学/串数变更后刷新充电电压硬上限
+    systemManager->syncChargeVoltageHardMax();
+
+    if (systemManager->upsHidService != nullptr) {
+        systemManager->upsHidService->setBatteryConfig(
+            config->cell_count,
+            getChemistryLimits(static_cast<BatteryChemistry_t>(config->chemistry)).nominal_cell_mV,
+            config->nominal_capacity_mAh);
+    }
+
     DBG.println(F("[SysMgr] BMS config applied successfully"));
 }
 
@@ -906,13 +952,35 @@ void SystemManagement::onConfigPowerChanged(EventType type, void* param) {
         DBG.println(F("[SysMgr] ERROR: Failed to apply Power config"));
         return;
     }
-    
+
+    // 配置热更后重新下发硬上限（applyPendingConfig 会钳位）
+    systemManager->syncChargeVoltageHardMax();
+
     DBG.println(F("[SysMgr] Power config applied successfully"));
 }
 
 // =============================================================================
 // 延迟启动相关方法实现
 // =============================================================================
+
+void SystemManagement::syncChargeVoltageHardMax() {
+    if (!powerManagement || !configManager) return;
+
+    const BMS_Config_t* bmsCfg = configManager->getBMSConfig();
+    if (!bmsCfg) return;
+
+    uint8_t cells = bmsCfg->cell_count;
+    if (cells < 1) cells = 1;
+    if (cells > 5) cells = 5;
+
+    uint16_t cell_max = getChemistryLimits(
+        static_cast<BatteryChemistry_t>(bmsCfg->chemistry)).recommended_charge_cell_mV;
+    uint16_t hard_max = (uint16_t)((uint32_t)cells * cell_max);
+
+    powerManagement->setChargeVoltageHardMax(hard_max);
+    DBG.printf_P(PSTR("[SysMgr] Charge voltage hard max = %u mV (chem=%u cells=%u)\n"),
+                 hard_max, bmsCfg->chemistry, cells);
+}
 
 /**
  * @brief 检查并执行延迟启动
@@ -1030,73 +1098,64 @@ void SystemManagement::onBmsFaultDetected(EventType type, void* param) {
  * - BMS_FAULT_PASSIVE_SHUTDOWN: 被动关机 - 关闭充放电
  */
 void SystemManagement::handleBmsFault(BMS_Fault_t fault_type) {
-    if (!bms || !powerManagement) {
-        DBG.println(F("[SysMgr] Cannot handle BMS fault: BMS or PowerManagement is null"));
-        return;
-    }
-    
     switch (fault_type) {
         case BMS_FAULT_OVER_TEMP:
             DBG.println(F("[SysMgr] OVER TEMP protection: Disabling both charge and discharge"));
             addTip(STR_TIP_BMS_OVER_TEMP);
-            bms->disableCharge();
-            bms->disableDischarge();
-            powerManagement->stopCharging();
+            if (bms) bms->disableBothFETs();
+            if (powerManagement) powerManagement->stopCharging();
             break;
-            
+
         case BMS_FAULT_OVER_VOLTAGE:
             DBG.println(F("[SysMgr] OVER VOLTAGE protection: Disabling charge"));
             addTip(STR_TIP_BMS_OVER_VOLTAGE);
-            bms->disableCharge();
-            powerManagement->stopCharging();
+            if (bms) bms->disableCharge();
+            if (powerManagement) powerManagement->stopCharging();
             break;
-            
+
         case BMS_FAULT_UNDER_VOLTAGE:
             DBG.println(F("[SysMgr] UNDER VOLTAGE protection: Disabling discharge"));
             addTip(STR_TIP_BMS_UNDER_VOLTAGE);
-            bms->disableDischarge();
+            if (bms) bms->disableDischarge();
             break;
-            
+
         case BMS_FAULT_OVER_CURRENT:
             DBG.println(F("[SysMgr] OVER CURRENT protection: Disabling both charge and discharge"));
             addTip(STR_TIP_BMS_OVER_CURRENT);
-            bms->disableCharge();
-            bms->disableDischarge();
-            powerManagement->stopCharging();
+            if (bms) bms->disableBothFETs();
+            if (powerManagement) powerManagement->stopCharging();
             break;
-            
+
         case BMS_FAULT_SHORT_CIRCUIT:
             DBG.println(F("[SysMgr] SHORT CIRCUIT protection: Emergency shutdown!"));
             addTip(STR_TIP_BMS_SHORT_CIRCUIT);
-            bms->emergencyShutdown();
-            powerManagement->stopCharging();
+            if (bms) bms->emergencyShutdown();
+            if (powerManagement) powerManagement->stopCharging();
             break;
-            
+
         case BMS_FAULT_CHIP_ERROR:
             DBG.println(F("[SysMgr] CHIP ERROR protection: Disabling both charge and discharge"));
             addTip(STR_TIP_BMS_CHIP_ERROR);
-            powerManagement->stopCharging();
+            if (powerManagement) powerManagement->stopCharging();
             break;
-            
+
         case BMS_FAULT_PASSIVE_SHUTDOWN:
             DBG.println(F("[SysMgr] PASSIVE SHUTDOWN protection: Disabling both charge and discharge"));
             addTip(STR_TIP_BMS_PASSIVE_SHUTDOWN);
-            bms->disableCharge();
-            bms->disableDischarge();
-            powerManagement->stopCharging();
+            if (bms) bms->disableBothFETs();
+            if (powerManagement) powerManagement->stopCharging();
             break;
-            
+
         case BMS_FAULT_NONE:
             DBG.println(F("[SysMgr] BMS fault cleared"));
             break;
-            
+
         default:
-            DBG.printf_P(PSTR("[SysMgr] Unknown BMS fault type: %d, taking safe action\n"), 
+            DBG.printf_P(PSTR("[SysMgr] Unknown BMS fault type: %d, taking safe action\n"),
                            static_cast<int>(fault_type));
             addTip(STR_TIP_BMS_UNKNOWN_FAULT, static_cast<int>(fault_type));
-            bms->disableCharge();
-            bms->disableDischarge();
-            powerManagement->stopCharging();
+            if (bms) bms->disableBothFETs();
+            if (powerManagement) powerManagement->stopCharging();
             break;
     }
 }
@@ -1115,6 +1174,11 @@ void SystemManagement::onDelayedStart() {
     // 小米传感器桥接延迟启动
     if (xiaomiBridge != nullptr) {
         xiaomiBridge->begin();
+    }
+
+    // 米家蓝牙广播延迟启动 (BLE 栈初始化 + ECDH 预生成，放在系统稳定后)
+    if (miotBeacon != nullptr) {
+        miotBeacon->begin();
     }
 
     if (mqttService != nullptr && systemConfig != nullptr) {
@@ -1142,9 +1206,9 @@ void SystemManagement::onDelayedStart() {
     }
 
     // Webhook 延迟启动 (与 HID / MQTT / XiaomiBridge 一起，等系统稳定后再启动)
-    if (webhookManager == nullptr) {
-        webhookManager = new WebhookManager(*configManager);
-        if (!webhookManager->begin()) {
+    if (webhookManager == nullptr && g_spiffs_available) {
+        webhookManager = new (std::nothrow) WebhookManager(*configManager);
+        if (!webhookManager || !webhookManager->begin()) {
             DBG.println("[SysMgr] WARNING: Webhook start failed");
             delete webhookManager;
             webhookManager = nullptr;
@@ -1219,9 +1283,11 @@ void SystemManagement::checkBQ76920Registers() {
     BMS_Config_t* config = configManager->getBMSConfig();
     uint8_t* regs = globalState.bms.bq76920_registers;
 
-    // 寄存器数据一次性读取，任一为0x00说明整批数据无效，跳过比对
+    // 寄存器数据一次性读取，任一为0x00说明整批数据无效，跳过比对。
+    // 注意 regs[11] 是 bq_offset，默认值就是 0（DEFAULT_OFFSET_MV=0），
+    // 不能参与有效性判断——此前把它列入守卫导致整个检查恒被跳过（死代码）
     if (regs[4] == 0x00 || regs[5] == 0x00 || regs[7] == 0x00 ||
-        regs[8] == 0x00 || regs[10] == 0x00 || regs[11] == 0x00) {
+        regs[8] == 0x00 || regs[10] == 0x00) {
         regMismatchCountBQ76920 = 0;
         bq76920RegWarning = false;
         return;
@@ -1485,10 +1551,7 @@ static constexpr uint32_t MIN_TOTAL_DURATION = 28800; // 累计静置 ≥ 8 小�
 void SystemManagement::scAnalysisTask(void* param) {
     SystemManagement* self = static_cast<SystemManagement*>(param);
 
-    // 首次启动延迟 5 分钟（等待系统稳定、NTP 同步）
-    vTaskDelay(pdMS_TO_TICKS(300000));
-
-    while (true) {
+    {
         uint32_t now = getTimestamp();
         uint32_t cutoff_ts = (now > 1000000000) ? now - (7 * 86400) : 0;
 
@@ -1504,11 +1567,11 @@ void SystemManagement::scAnalysisTask(void* param) {
         DBG.printf_P(PSTR("SC: done, stack min free=%u bytes\n"),
                      (unsigned)stack_hwm * sizeof(StackType_t));
 
-        // 每 24 小时执行一次（分段延时，避免 86400000 溢出 TickType_t）
-        for (int i = 0; i < 24; i++) {
-            vTaskDelay(pdMS_TO_TICKS(3600000));
-        }
     }
+    WorkSchedule::analysisStack = uxTaskGetStackHighWaterMark(nullptr);
+    WorkSchedule::analysis = 2;
+    CrashRing::push(CrashRing::TAG_SC_END);
+    vTaskDelete(nullptr);
 }
 
 void SystemManagement::runSelfConsumptionAnalysis(const RawScanResult& scan_result) {
@@ -1539,14 +1602,23 @@ void SystemManagement::runSelfConsumptionAnalysis(const RawScanResult& scan_resu
 // 合并扫描函数：扫描静置段
 // =============================================================================
 
+static void* allocateAnalysisBuffer(size_t bytes) {
+    constexpr uint32_t external = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    if (heap_caps_get_total_size(external)) return heap_caps_calloc(1, bytes, external);
+    if (heap_caps_get_free_size(internal) < bytes + 16384 ||
+        heap_caps_get_largest_free_block(internal) < bytes + 4096) return nullptr;
+    return heap_caps_calloc(1, bytes, internal);
+}
+
 bool SystemManagement::scanRawSamples(uint32_t cutoff_ts, RawScanResult& result) {
     result.seg_count = 0;
 
     // 堆分配缓冲区
     static const int MAX_RAW_FILES = 32;
     const int CHUNK = 32;
-    char (*filenames)[32] = (char(*)[32])calloc(MAX_RAW_FILES, 32);
-    RawSample* buf = (RawSample*)malloc(CHUNK * sizeof(RawSample));
+    char (*filenames)[32] = (char(*)[32])allocateAnalysisBuffer(MAX_RAW_FILES * 32);
+    RawSample* buf = (RawSample*)allocateAnalysisBuffer(CHUNK * sizeof(RawSample));
     if (!filenames || !buf) {
         free(filenames);
         free(buf);
@@ -1808,7 +1880,9 @@ bool SystemManagement::findQuiescentSegments(uint32_t now_ts, const RawScanResul
     float q_actual = q_nominal * soh / 100.0f;
 
     // 直接用SOC差值计算
-    float delta_soc = fabsf(seg.soc_start - seg.soc_end);  // %
+    float delta_soc = seg.soc_start - seg.soc_end;
+    if (!(delta_soc > 0) || seg.temp_max - seg.temp_min > 5) return false;
+    if (bms->chemistry() == CHEM_LFP && seg.soc_start >= 87 && seg.soc_end <= 22) return false;
     float soc_rate = delta_soc / span_hours;                // %/h
     float sc_current = q_actual * soc_rate / 100.0f;       // mA
 
@@ -1817,7 +1891,7 @@ bool SystemManagement::findQuiescentSegments(uint32_t now_ts, const RawScanResul
     float sc_25c = sc_current / (1.0f + 0.015f * (t_avg - 25.0f));
 
     // 合理性检查：自消耗上限 20mA（约480mAh/天）
-    if (sc_25c > 20.0f) return false;
+    if (!(sc_25c > 0 && sc_25c <= 20.0f)) return false;
 
     // 调试信息
     DBG.printf_P(PSTR("SC: %.4f%%->%.4f%% dSOC:%.4f%% t:%.1fh sc:%.3fmA\n"),
@@ -1857,8 +1931,8 @@ void SystemManagement::analyzeBurstIR() {
     static constexpr uint8_t  IR_RECENT_COUNT = 10;
     const int CHUNK = 20;
 
-    BurstSample* recent_buf = (BurstSample*)malloc(MAX_BURST_SAMPLES * sizeof(BurstSample));
-    BurstSample* buf = (BurstSample*)malloc(CHUNK * sizeof(BurstSample));
+    BurstSample* recent_buf = (BurstSample*)allocateAnalysisBuffer(MAX_BURST_SAMPLES * sizeof(BurstSample));
+    BurstSample* buf = (BurstSample*)allocateAnalysisBuffer(CHUNK * sizeof(BurstSample));
     if (!recent_buf || !buf) {
         free(recent_buf);
         free(buf);
@@ -1907,14 +1981,14 @@ void SystemManagement::analyzeBurstIR() {
 
     for (uint32_t i = ir_start; i < recent_count; i++) {
         BurstSample& bs = recent_buf[i];
-        int16_t delta_current = bs.current_after - bs.current_before;
-        if (delta_current == 0) continue;
+        int32_t delta_current = bs.current_after - bs.current_before;
+        if (abs(delta_current) < bms->limits().burst_min_delta_mA) continue;
 
         for (uint8_t ch = 0; ch < 5; ch++) {
-            if (bs.cell_after[ch] == 0) continue;
+            if (!bs.cell_after[ch] || !bs.cell_before[ch]) continue;
 
             int16_t delta_mv = (int16_t)bs.cell_after[ch] - (int16_t)bs.cell_before[ch];
-            float r_mΩ = fabsf((float)delta_mv / (float)delta_current * 1000.0f);
+            float r_mΩ = (float)delta_mv / (float)delta_current * 1000.0f;
 
             if (r_mΩ > 0.5f && r_mΩ < 500.0f) {
                 ir_sum[ch] += r_mΩ;

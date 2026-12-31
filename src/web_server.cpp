@@ -10,11 +10,17 @@
 #include <ArduinoJson.h>
 #include <Update.h>
 #include "debug.h"
+#include "crash_ring.h"
 #include "webhook_manager.h"
 #include "webhook_presets.h"
 #include <esp_ota_ops.h>
+#include <WiFi.h>
+#include <esp_coexist.h>
+#include <esp_heap_caps.h>
 #include <Ticker.h>
 #include <SPIFFS.h>
+#include <algorithm>
+#include <memory>
 
 extern WebhookManager* webhookManager;
 
@@ -24,8 +30,48 @@ extern WebhookManager* webhookManager;
 
 // OTA 结果跟踪标志 (upload handler 与 request handler 共享)
 static bool s_otaSuccess = false;
+static uint32_t s_allocFailures = 0;
+static bool s_allocHookReady = false;
+
+static uint32_t lastFailBytes, lastFailCaps;
+static void IRAM_ATTR recordAllocFailure(size_t bytes, uint32_t caps, const char*) {
+  __atomic_store_n(&lastFailBytes, bytes, __ATOMIC_RELAXED);
+  __atomic_store_n(&lastFailCaps, caps, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&s_allocFailures, 1U, __ATOMIC_RELAXED);
+}
 
 extern bool g_is_new_board;
+
+bool miotBeaconStatusActive();
+bool miotBeaconStatusBound();
+bool miotBeaconStatusLoggedIn();
+uint32_t miotBeaconDiagRebuild();
+uint32_t miotBeaconDiagFail();
+int miotBeaconDiagLastRc();
+int32_t miotBeaconDiagIntPre();
+int32_t miotBeaconDiagIntPostRel();
+int32_t miotBeaconDiagIntPostBle();
+int32_t miotBeaconDiagRelRc();
+bool miotBeaconDiagStackUp();
+bool miotBeaconDiagResident();
+void miotBeaconForceStackDown();
+void miotBeaconOtaHaltRelease();
+uint8_t miotBeaconDiagWindowMode();
+uint32_t miotBeaconDiagWindowLeftS();
+uint32_t miotBeaconDiagCycles();
+uint32_t miotBeaconDeferred();
+uint32_t miotBeaconDeferredFree();
+uint32_t miotBeaconDeferredLargest();
+uint32_t miotBeaconDeferEpDur();
+uint32_t miotBeaconDeferEpCnt();
+uint32_t miotBeaconDeferEpMin();
+uint32_t miotBeaconDeferEpBig();
+uint32_t miotBeaconDeferLiveS();
+int32_t miotBeaconDiagIntPostDown();
+bool miotBeaconPairWindow(uint32_t dur_ms);
+bool miotBeaconUnbind();
+uint16_t miotBeaconAuthTrace(char* buf, uint16_t cap);
+uint16_t miotBeaconAuthLog(char* buf, uint16_t cap);
 
 // =============================================================================
 // Constructor and Destructor
@@ -33,8 +79,9 @@ extern bool g_is_new_board;
 
 WebServer::WebServer(ConfigManager* configMgr, SystemManagement* sysMgr, int port)
     : server(port), ws("/ws"), configManager(configMgr), systemManager(sysMgr),
-      login_failures_(0), login_lockout_until_(0) {
+      last_ws_notify_ms_(0) {
   memset(sessions_, 0, sizeof(sessions_));
+  for (int i = 0; i < MAX_LOGIN_TRACK; i++) login_track_[i].used = false;
 
   if (systemManager == nullptr) {
     DBG.println(F("WebServer: CONFIG_MODE (no systemManager)"));
@@ -52,8 +99,9 @@ WebServer::~WebServer() {
 // =============================================================================
 
 // 请求体分块收集器：累积到 request->_tempObject（String*），由 handler 取走并释放
-// 上限 8KB：/save 最大合法请求 ~3KB，超限直接停止累积（login/setup 免认证，需防内存耗尽）
-static const size_t BODY_MAX_LEN = 8192;
+// 上限 12KB：/save 最大合法请求 ~3KB；/api/webhook 满配（5 端点 ×3 触发器、字段全满）实测约 11KB。
+// 超限直接停止累积（login/setup 免认证，需防内存耗尽）；String 只按实际体增长
+static const size_t BODY_MAX_LEN = 12288;
 static void collectBody(AsyncWebServerRequest* request, uint8_t* data, size_t len) {
   if (!request->_tempObject) {
     request->_tempObject = new String();
@@ -109,6 +157,13 @@ void WebServer::onAuthBody(const char* uri, ArRequestHandlerFunction handler) {
 }
 
 bool WebServer::begin() {
+  s_allocHookReady = heap_caps_register_failed_alloc_callback(recordAllocFailure) == ESP_OK;
+  // 握手门卫：已设置访问凭证时，WS 升级请求须携带有效会话（Cookie / token 参数 / Basic），
+  // 否则 401 拒绝（此前 /ws 完全无认证，局域网任意客户端可拉取遥测数据）
+  ws.handleHandshake([this](AsyncWebServerRequest* request) {
+    return this->wsHandshakeOk(request);
+  });
+
   ws.onEvent([this](AsyncWebSocket* server, AsyncWebSocketClient* client, 
                     AwsEventType type, void* arg, uint8_t* data, size_t len) {
     this->onWsEvent(server, client, type, arg, data, len);
@@ -146,16 +201,57 @@ void WebServer::setupHttpRoutes() {
   onAuth("/bms/reset-data", HTTP_POST, [this](AsyncWebServerRequest* r) { handleBmsResetData(r); });
   onAuth("/api/clear-tips", HTTP_POST, [this](AsyncWebServerRequest* r) { handleClearTips(r); });
   onAuth("/api/restart", HTTP_POST, [this](AsyncWebServerRequest* r) { handleRestart(r); });
+  onAuth("/api/miot/pair", HTTP_POST, [this](AsyncWebServerRequest* r) {
+    char buf[96];
+    bool ok = miotBeaconPairWindow(120000);
+    snprintf_P(buf, sizeof(buf), PSTR("{\"success\":%s,\"seconds\":%d}"),
+               ok ? "true" : "false", ok ? 120 : 0);
+    r->send(ok ? 200 : 409, "application/json", buf);
+  });
+  onAuth("/api/miot/unbind", HTTP_POST, [this](AsyncWebServerRequest* r) {
+    char buf[64];
+    bool ok = miotBeaconUnbind();
+    snprintf_P(buf, sizeof(buf), PSTR("{\"success\":%s}"), ok ? "true" : "false");
+    r->send(ok ? 200 : 409, "application/json", buf);
+  });
+  onAuth("/api/diag/auth", HTTP_GET, [this](AsyncWebServerRequest* r) {
+    char* tbuf = (char*)heap_caps_malloc(3200, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tbuf) {
+      r->send(503, "text/plain", "diag busy");
+      return;
+    }
+    uint16_t n = miotBeaconAuthTrace(tbuf, 3200);
+    if (n == 0) {
+      snprintf_P(tbuf, 3200, PSTR("[]"));
+    }
+    r->send(200, "application/json", tbuf);
+    free(tbuf);
+  });
+  onAuth("/api/diag/authlog", HTTP_GET, [this](AsyncWebServerRequest* r) {
+    char* lbuf = (char*)heap_caps_malloc(896, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!lbuf) {
+      r->send(503, "text/plain", "diag busy");
+      return;
+    }
+    uint16_t n = miotBeaconAuthLog(lbuf, 896);
+    if (n == 0) {
+      snprintf_P(lbuf, 896, PSTR("(no auth log yet)"));
+    }
+    r->send(200, "text/plain", lbuf);
+    free(lbuf);
+  });
   onAuth("/api/calibration", HTTP_GET, [this](AsyncWebServerRequest* r) { handleCalibrationGet(r); });
   onAuthBody("/api/calibration", [this](AsyncWebServerRequest* r) { handleCalibrationPost(r); });
   onAuthBody("/api/set-lang", [this](AsyncWebServerRequest* r) { handleSetLang(r); });
 
   // ---- Webhook API (认证) ----
+  // 注意：库默认 URI 匹配为"精确 或 前缀+"/""，且 handler 按注册顺序取第一个匹配，
+  // 因此所有 /api/webhook 子路径必须先于 /api/webhook 路由注册，否则会被抢先匹配
+  // （此前 GET /api/webhook/test-result 被 GET /api/webhook 接走，测试轮询恒超时）
   onAuth("/api/webhook/presets", HTTP_GET, [this](AsyncWebServerRequest* r) { handleWebhookPresets(r); });
-  onAuth("/api/webhook", HTTP_GET, [this](AsyncWebServerRequest* r) { handleWebhookGet(r); });
-  // 注意：/api/webhook/test 必须先于 /api/webhook 注册，
-  // 否则 POST /api/webhook/test 会被 /api/webhook 的保存路由抢先匹配，导致测试发送失效
   onAuthBody("/api/webhook/test", [this](AsyncWebServerRequest* r) { handleWebhookTest(r); });
+  onAuth("/api/webhook/test-result", HTTP_GET, [this](AsyncWebServerRequest* r) { handleWebhookTestResult(r); });
+  onAuth("/api/webhook", HTTP_GET, [this](AsyncWebServerRequest* r) { handleWebhookGet(r); });
   onAuthBody("/api/webhook", [this](AsyncWebServerRequest* r) { handleWebhookPost(r); });
 
   // ---- 状态查询接口（认证）----
@@ -169,6 +265,73 @@ void WebServer::setupHttpRoutes() {
   onAuth("/api/raw-file", HTTP_GET, [this](AsyncWebServerRequest* r) { handleFileDownload(r, "/raw/"); });
   onAuth("/api/log-files", HTTP_GET, [this](AsyncWebServerRequest* r) { handleFileList(r, "/log"); });
   onAuth("/api/log-file", HTTP_GET, [this](AsyncWebServerRequest* r) { handleFileDownload(r, "/log/"); });
+
+  // 黑匣子：跨 panic/WDT 复位的 RTC 飞行记录（文本，旧→新）
+  onAuth("/api/crash", HTTP_GET, [](AsyncWebServerRequest* r) {
+    r->send(200, "text/plain; charset=utf-8", CrashRing::report());
+  });
+
+#if DEBUG_MODE
+  // 系统日志删除：置位后由 loopTask 分片执行。单文件 POST /api/log-delete?name=xxx.log；清空 POST /api/log-clear
+  onAuth("/api/log-delete", HTTP_POST, [](AsyncWebServerRequest* r) {
+    const bool ok = DebugLogger::getInstance().requestDelete(r->arg("name").c_str());
+    r->send(200, "application/json", ok ? "{\"success\":true}" : "{\"success\":false}");
+  });
+  onAuth("/api/log-clear", HTTP_POST, [](AsyncWebServerRequest* r) {
+    const bool ok = DebugLogger::getInstance().requestClearAll();
+    r->send(200, "application/json", ok ? "{\"success\":true}" : "{\"success\":false}");
+  });
+#endif
+
+  // 诊断面：堆/共存/BLE 广播计数（BLE-WiFi 共存劣化排查用，体积小、恒定分配）
+  onAuth("/api/diag", HTTP_GET, [this](AsyncWebServerRequest* r) {
+    char buf[1408];
+    using namespace WorkSchedule;
+    const char* coex = esp_coex_version_get();
+    const int written = snprintf_P(buf, sizeof(buf),
+      PSTR("{\"uptime_ms\":%lu,\"heap_free\":%lu,\"heap_min\":%lu,\"heap_biggest\":%u,"
+           "\"heap_int_min\":%u,\"alloc_fail\":%ld,\"heap_int\":%u,\"heap_itot\":%u,\"psram_free\":%u,\"coex_ver\":\"%s\",\"wifi_rssi\":%d,\"ps_sleep\":%d,"
+           "\"adv_rebuild\":%lu,\"adv_fail\":%lu,\"adv_rc\":%d,\"bound\":%d,"
+           "\"int_pre\":%ld,\"rel_rc\":%ld,\"int_post_rel\":%ld,\"int_post_ble\":%ld,"
+           "\"ble_deferred\":%u,\"defer_free\":%u,\"defer_big\":%u,"
+           "\"dfr_ep_dur\":%u,\"dfr_ep_cnt\":%u,\"dfr_ep_min\":%u,\"dfr_ep_big\":%u,\"dfr_live\":%u,\"fail_bytes\":%u,\"fail_caps\":%u,"
+           "\"wh_pending\":%u,\"wh_worker\":%u,\"wh_starts\":%u,\"wh_before\":%u,\"wh_after\":%u,\"wh_stack_min\":%u,"
+           "\"tls_active\":%u,\"tls_min\":%u,\"tls_deferred\":%u,\"sc_active\":%u,\"sc_before\":%u,\"sc_after\":%u,\"sc_stack_min\":%u,"
+           "\"stack_up\":%d,\"resident\":%d,\"wmode\":%d,\"wleft\":%lu,\"cycles\":%lu,\"int_post_down\":%ld,\"rst\":%d,\"hb_age\":%lu}"),
+      (unsigned long)millis(), (unsigned long)ESP.getFreeHeap(),
+      (unsigned long)esp_get_minimum_free_heap_size(),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      s_allocHookReady ? (long)__atomic_load_n(&s_allocFailures, __ATOMIC_RELAXED) : -1L,
+      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+       (unsigned)heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+      coex ? coex : "?",
+      WiFi.isConnected() ? WiFi.RSSI() : 0,
+      WiFi.getSleep() ? 1 : 0,
+      (unsigned long)miotBeaconDiagRebuild(), (unsigned long)miotBeaconDiagFail(),
+      miotBeaconDiagLastRc(), miotBeaconStatusBound() ? 1 : 0,
+      (long)miotBeaconDiagIntPre(), (long)miotBeaconDiagRelRc(),
+      (long)miotBeaconDiagIntPostRel(), (long)miotBeaconDiagIntPostBle(),
+      (unsigned)miotBeaconDeferred(), (unsigned)miotBeaconDeferredFree(), (unsigned)miotBeaconDeferredLargest(),
+       (unsigned)miotBeaconDeferEpDur(), (unsigned)miotBeaconDeferEpCnt(),
+       (unsigned)miotBeaconDeferEpMin(), (unsigned)miotBeaconDeferEpBig(), (unsigned)miotBeaconDeferLiveS(),
+      (unsigned)__atomic_load_n(&lastFailBytes, __ATOMIC_RELAXED), (unsigned)__atomic_load_n(&lastFailCaps, __ATOMIC_RELAXED),
+      (unsigned)pending.load(), (unsigned)worker.load(), (unsigned)workerStarts.load(),
+      (unsigned)workerBefore.load(), (unsigned)workerAfter.load(), (unsigned)workerStack.load(),
+      (unsigned)tls.load(), (unsigned)tlsMin.load(), (unsigned)tlsDeferred.load(), (unsigned)analysis.load(),
+      (unsigned)analysisBefore.load(), (unsigned)analysisAfter.load(), (unsigned)analysisStack.load(),
+      miotBeaconDiagStackUp() ? 1 : 0, miotBeaconDiagResident() ? 1 : 0, (int)miotBeaconDiagWindowMode(),
+      (unsigned long)miotBeaconDiagWindowLeftS(),
+      (unsigned long)miotBeaconDiagCycles(), (long)miotBeaconDiagIntPostDown(),
+      (int)esp_reset_reason(),
+       (unsigned long)(millis() - CrashRing::lastHeartbeatMs()));
+    if (written < 0 || (size_t)written >= sizeof(buf)) {
+      r->send(503, "application/json", "{}");
+      return;
+    }
+    r->send(200, "application/json", buf);
+  });
 
   // Prometheus metrics - 按需求豁免认证
   server.on("/metrics", HTTP_GET, [this](AsyncWebServerRequest* request) {
@@ -201,6 +364,7 @@ void WebServer::handleFirmwareResult(AsyncWebServerRequest* request) {
     String message = Update.hasError() ? Update.errorString() : "OTA verification or write failed";
     sendErrorResponse(request, message, 500);
     DBG.println(F("OTA: 升级失败，固件未写入。"));
+    miotBeaconOtaHaltRelease();  /* 不重启：解锁 BLE（上传中途中止无回调的场景由 bridge 超时兜底） */
     return;
   }
 
@@ -248,7 +412,7 @@ void WebServer::onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
                           AwsEventType type, void* arg, uint8_t* data, size_t len) {
   if (type == WS_EVT_CONNECT) {
     if (systemManager != nullptr) {
-      notifyClients();
+      notifyClients(true);
     } else {
       StaticJsonDocument<256> doc;
       doc["status"] = "config_mode";
@@ -260,7 +424,8 @@ void WebServer::onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
       client->text(buffer);
     }
   }else if (type == WS_EVT_DATA) {
-    // 处理客户端消息
+    // 合法消息仅 "get"，超长直接丢弃（防止未限长的 String 拼接消耗内存）
+    if (len > 64) return;
     String msg = "";
     for (size_t i = 0; i < len; i++) {
       msg += (char)data[i];
@@ -279,7 +444,16 @@ void WebServer::cleanupWsClients() {
   ws.cleanupClients();
 }
 
-void WebServer::notifyClients() {
+void WebServer::notifyClients(bool force) {
+  // 客户端 "get" 消息 3s 一次/客户端，多客户端时可能叠加；
+  // 通知最小间隔 1s（新连接首推不受限），限制 JSON 序列化 CPU/堆开销
+  unsigned long now = millis();
+  if (!force && last_ws_notify_ms_ != 0 &&
+      (long)(now - last_ws_notify_ms_) > 0 && now - last_ws_notify_ms_ < 1000) {
+    return;
+  }
+  last_ws_notify_ms_ = now;
+
   ws.cleanupClients();  // 回收断开的 WebSocket 客户端，防止内存泄漏
 
   if (systemManager == nullptr) {
@@ -295,6 +469,8 @@ void WebServer::notifyClients() {
   }
   
   if (ws.count() == 0) return;
+  constexpr uint32_t wsCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  if (heap_caps_get_free_size(wsCaps) < 12288 || heap_caps_get_largest_free_block(wsCaps) < 4096) return;
   
   const System_Global_State& state = systemManager->getGlobalState();
   DynamicJsonDocument doc(3584);
@@ -321,6 +497,7 @@ void WebServer::notifyClients() {
   // BMS data - 完整数据
   JsonObject bms = doc.createNestedObject("bms");
   bms["soc"] = state.bms.soc;
+  bms["cal_due"] = state.bms.soc_error_est > 5.0f;
   bms["soh"] = state.bms.soh;
   bms["voltage"] = state.bms.voltage;
   bms["current"] = state.bms.current;
@@ -395,13 +572,22 @@ void WebServer::notifyClients() {
   system["board_temperature_sht"] = state.system.board_temperature_sht;
   system["board_humidity"] = state.system.board_humidity;
   system["firmware_version"] = state.system.firmware_version;
+  system["miot_enabled"] = miotBeaconStatusActive();
+  system["miot_bound"] = miotBeaconStatusBound();
+  system["miot_logged_in"] = miotBeaconStatusLoggedIn();
+  system["miot_stack_up"] = miotBeaconDiagStackUp();
+  system["miot_resident"] = miotBeaconDiagResident();
+  system["miot_wmode"] = miotBeaconDiagWindowMode();
+  system["miot_wleft"] = miotBeaconDiagWindowLeftS();
 
   // 自消耗计算数据
   doc["self_consumption_mA"] = serialized(String(state.self_consumption_mA, 2));
   doc["sc_last_update"] = state.sc_last_update;
 
+  if (doc.overflowed()) return;
   String json;
-  serializeJson(doc, json);
+  const size_t len = measureJson(doc);
+  if (!json.reserve(len) || serializeJson(doc, json) != len) return;
   ws.textAll(json);
 }
 
@@ -834,23 +1020,57 @@ const char* WebServer::createSession() {
   return sessions_[slot].token;
 }
 
-bool WebServer::checkSessionCookie(AsyncWebServerRequest* request) {
+// 返回请求 Cookie 对应的有效会话 token（滑动续期），无则 nullptr
+const char* WebServer::sessionTokenFromRequest(AsyncWebServerRequest* request) {
   char token[33];
-  if (!extractSessionToken(request, token)) return false;
+  if (!extractSessionToken(request, token)) return nullptr;
 
   unsigned long now = millis();
   for (int i = 0; i < MAX_SESSIONS; i++) {
     if (!sessions_[i].valid) continue;
-    // 过期清理（滑动 TTL）
     if (now - sessions_[i].last_seen > SESSION_TTL_MS) {
       sessions_[i].valid = false;
       continue;
     }
     if (strcmp(sessions_[i].token, token) == 0) {
-      sessions_[i].last_seen = now; // 活动续期
-      return true;
+      sessions_[i].last_seen = now;
+      return sessions_[i].token;
     }
   }
+  return nullptr;
+}
+
+bool WebServer::checkSessionCookie(AsyncWebServerRequest* request) {
+  return sessionTokenFromRequest(request) != nullptr;
+}
+
+// WebSocket 升级握手认证：凭证未设置（配置模式）放行；
+// 已设置时接受 会话 Cookie / ?token= 查询参数 / HTTP Basic 三种方式
+bool WebServer::wsHandshakeOk(AsyncWebServerRequest* request) {
+  if (!configManager->hasWebCredentials()) return true;
+
+  if (checkSessionCookie(request)) return true;
+
+  const AsyncWebParameter* p = request->getParam("token", false);
+  if (p) {
+    String tok = p->value();
+    if (tok.length() == 32) {
+      unsigned long now = millis();
+      for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (!sessions_[i].valid) continue;
+        if (now - sessions_[i].last_seen > SESSION_TTL_MS) {
+          sessions_[i].valid = false;
+          continue;
+        }
+        if (strcmp(sessions_[i].token, tok.c_str()) == 0) {
+          sessions_[i].last_seen = now;
+          return true;
+        }
+      }
+    }
+  }
+
+  if (request->authenticate(configManager->getWebUsername(), configManager->getWebPassword())) return true;
   return false;
 }
 
@@ -932,6 +1152,23 @@ void WebServer::sendJsonWithNewSession(AsyncWebServerRequest* request, const cha
   request->send(response);
 }
 
+// 按连接取登录跟踪槽位；无空位时复用失败计数最少的槽位
+WebServer::LoginTracker* WebServer::loginTrackerFor(AsyncClient* client) {
+  for (int i = 0; i < MAX_LOGIN_TRACK; i++) {
+    if (login_track_[i].used && login_track_[i].client == client) return &login_track_[i];
+  }
+  int slot = 0;
+  for (int i = 0; i < MAX_LOGIN_TRACK; i++) {
+    if (!login_track_[i].used) { slot = i; break; }
+    if (login_track_[i].failures < login_track_[slot].failures) slot = i;
+  }
+  login_track_[slot].client = client;
+  login_track_[slot].used = true;
+  login_track_[slot].failures = 0;
+  login_track_[slot].lockout_until = 0;
+  return &login_track_[slot];
+}
+
 void WebServer::handleAuthLogin(AsyncWebServerRequest* request) {
   // 请求体大小检查：防止未认证客户端发送超大 body 耗尽内存
   if (request->_tempObject && ((String*)request->_tempObject)->length() >= BODY_MAX_LEN) {
@@ -939,9 +1176,10 @@ void WebServer::handleAuthLogin(AsyncWebServerRequest* request) {
     discardBody(request);
     return;
   }
-  // 暴力破解限制：锁定期内直接拒绝
+  // 暴力破解限制：按连接计数，锁定期内直接拒绝
   unsigned long now = millis();
-  if (login_lockout_until_ != 0 && (long)(login_lockout_until_ - now) > 0) {
+  LoginTracker* tr = loginTrackerFor(request->client());
+  if (tr->lockout_until != 0 && (long)(tr->lockout_until - now) > 0) {
     request->send(429, "application/json",
       "{\"success\":false,\"message\":\"Too many failed attempts, try again later\"}");
     discardBody(request);
@@ -958,12 +1196,23 @@ void WebServer::handleAuthLogin(AsyncWebServerRequest* request) {
   String password;
   if (!parseCredentials(request, username, password)) return;
 
-  if (strcmp(username.c_str(), configManager->getWebUsername()) != 0 ||
-      strcmp(password.c_str(), configManager->getWebPassword()) != 0) {
-    login_failures_++;
-    if (login_failures_ >= 5) {
-      login_lockout_until_ = now + 60000UL; // 锁定 60s
-      login_failures_ = 0;
+  // 优先用 SHA-256 摘要比对（NVS 主存储），无摘要时回退明文（降级兼容窗口）
+  bool authOk = false;
+  if (configManager->hasWebPasswordHash()) {
+    uint8_t digest[32];
+    ConfigManager::sha256Digest(password.c_str(), digest);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) diff |= (uint8_t)(digest[i] ^ configManager->getWebPasswordHash()[i]);
+    authOk = (diff == 0);
+  } else {
+    authOk = (strcmp(password.c_str(), configManager->getWebPassword()) == 0);
+  }
+
+  if (strcmp(username.c_str(), configManager->getWebUsername()) != 0 || !authOk) {
+    tr->failures++;
+    if (tr->failures >= 5) {
+      tr->lockout_until = now + 60000UL; // 锁定 60s
+      tr->failures = 0;
       DBG.println(F("[WebServer] Login locked out for 60s (too many failures)"));
     }
     request->send(401, "application/json",
@@ -972,8 +1221,8 @@ void WebServer::handleAuthLogin(AsyncWebServerRequest* request) {
   }
 
   // 登录成功
-  login_failures_ = 0;
-  login_lockout_until_ = 0;
+  tr->failures = 0;
+  tr->lockout_until = 0;
   sendJsonWithNewSession(request, "{\"success\":true,\"message\":\"Logged in\"}");
   DBG.println(F("[WebServer] Login OK, session created"));
 }
@@ -1040,233 +1289,248 @@ void WebServer::handleAuthChange(AsyncWebServerRequest* request) {
 // Configuration Page Handlers
 // =============================================================================
 
+// 发送 PROGMEM HTML 页面并附带 X-Frame-Options（防点击劫持：
+// 登录/设置页若可被第三方页面 iframe 嵌套，可搭便车提交凭证）
+static void sendHtmlPage(AsyncWebServerRequest* request, const char* page) {
+  AsyncWebServerResponse* resp = request->beginResponse_P(200, "text/html", (PGM_P)page);
+  resp->addHeader("X-Frame-Options", "DENY");
+  request->send(resp);
+}
+
 void WebServer::handleRoot(AsyncWebServerRequest* request) {
   if (configManager->hasWebCredentials()) {
     // 已设置凭证：未登录则显示登录页面
     if (!isAuthenticated(request)) {
-      request->send_P(200, "text/html", AUTH_LOGIN_PAGE);
+      sendHtmlPage(request, AUTH_LOGIN_PAGE);
       return;
     }
   } else if (systemManager != nullptr) {
     // 正常模式但凭证为空（旧固件升级场景）：强制先设置账户密码
-    request->send_P(200, "text/html", AUTH_SETUP_PAGE);
+    sendHtmlPage(request, AUTH_SETUP_PAGE);
     return;
   }
   // 已登录，或配置模式且凭证为空（向导内强制设置凭证）
   renderSPA(request);
 }
 
-static String buildChargingWindowsJson(const void* windows, uint8_t count) {
-  // 使用匿名结构避免依赖 power_management.h
-  struct Window { uint8_t day_mask; uint8_t start_hour; uint8_t end_hour; };
-  const Window* w = (const Window*)windows;
+struct SpaRenderState {
+  const Configuration* sys;
+  const BMS_Config_t* bms;
+  const Power_Config_t* pwr;
+  const System_Global_State* statePtr;
+  bool isConfigMode;
+  char token[33];
+  const char* pos = SPA_PAGE_TEMPLATE;
+  const char* pending = nullptr;
+  size_t remaining = 0;
+  char tmp[64];
+  const char* attr = nullptr;
+  decltype(Power_Config_t::charging_windows) windows;
+  uint8_t windowIndex = UINT8_MAX;
+  uint8_t windowCount = 0;
 
-  String json = "[";
-  for (uint8_t i = 0; i < count; i++) {
-    if (i > 0) json += ",";
-    json += "{\"id\":" + String(i);
-    json += ",\"day_mask\":" + String(w[i].day_mask);
-    json += ",\"start_hour\":" + String(w[i].start_hour);
-    json += ",\"end_hour\":" + String(w[i].end_hour) + "}";
+  void snapshotWindows(ConfigManager& manager) {
+    Configuration system;
+    BMS_Config_t battery;
+    Power_Config_t power;
+    manager.snapshotConfigurations(system, battery, power);
+    memcpy(windows, power.charging_windows, sizeof(windows));
+    windowCount = std::min<size_t>(power.charging_window_count, sizeof(windows) / sizeof(windows[0]));
   }
-  json += "]";
-  return json;
-}
 
-// HTML 属性值转义（防 XSS）：仅处理 " < > &
-static void escapeHtmlAttr(const char* in, char* out, size_t outSize) {
-  size_t j = 0;
-  for (size_t i = 0; in[i] && j + 6 < outSize; i++) {
-    char c = in[i];
-    if      (c == '"')  { memcpy(out+j, "&quot;", 6); j += 6; }
-    else if (c == '<')  { memcpy(out+j, "&lt;", 4);   j += 4; }
-    else if (c == '>')  { memcpy(out+j, "&gt;", 4);   j += 4; }
-    else if (c == '&')  { memcpy(out+j, "&amp;", 5);  j += 5; }
-    else { out[j++] = c; }
+  void emitStr(const char* s) {
+    pending = s;
+    remaining = strlen(s);
   }
-  out[j] = '\0';
-}
+
+  template<size_t N>
+  void emitEsc(const char (&s)[N]) {
+    static_assert(N <= sizeof(tmp));
+    memcpy(tmp, s, N);
+    tmp[N - 1] = '\0';
+    attr = tmp;
+  }
+
+  void nextAttr() {
+    switch (*attr) {
+      case '\0': attr = nullptr; return;
+      case '"': emitStr("&quot;"); break;
+      case '<': emitStr("&lt;"); break;
+      case '>': emitStr("&gt;"); break;
+      case '&': emitStr("&amp;"); break;
+      default:
+        pending = attr;
+        remaining = strcspn(attr, "\"<>&");
+        attr += remaining;
+        return;
+    }
+    ++attr;
+  }
+
+  void nextWindow() {
+    const auto& w = windows[windowIndex];
+    snprintf(tmp, sizeof(tmp), "%s{\"id\":%d,\"day_mask\":%d,\"start_hour\":%d,\"end_hour\":%d}",
+             windowIndex ? "," : "", windowIndex, w.day_mask, w.start_hour, w.end_hour);
+    ++windowIndex;
+    emitStr(tmp);
+  }
+
+  void emitNum(int v) { snprintf(tmp, sizeof(tmp), "%d", v); emitStr(tmp); }
+  void emitFloat1(float v) { snprintf(tmp, sizeof(tmp), "%.1f", v); emitStr(tmp); }
+  void emitFloat0(float v) { snprintf(tmp, sizeof(tmp), "%.0f", v); emitStr(tmp); }
+  void emitLong(unsigned long v) { snprintf(tmp, sizeof(tmp), "%lu", v); emitStr(tmp); }
+
+  size_t emitPlaceholder() {
+    size_t consumed = 0;
+    #define PH(name, body) \
+      if (strncmp(pos, "%" name "%", sizeof(name) + 1) == 0) { \
+        consumed = sizeof(name) + 1; \
+        body; \
+        return consumed; \
+      }
+
+    PH("COMMON_CSS", emitStr(COMMON_CSS);)
+    PH("CONFIG_CSS", emitStr(CONFIG_CSS);)
+    PH("OTA_CSS", emitStr(OTA_CSS);)
+    PH("WIZARD_CSS", emitStr(WIZARD_CSS);)
+    PH("SPA_JS", emitStr(SPA_PAGE_JS);)
+    PH("CONFIG_MODE", emitNum(isConfigMode ? 1 : 0);)
+    PH("CURLANG", emitStr(I18n::getLangCode());)
+    PH("INITIAL_CELLS", emitNum(isConfigMode ? 3 : bms->cell_count);)
+    PH("WINDOWS", windowIndex = 0;)
+    PH("WSTOKEN", emitStr(token);)
+
+    // --- 系统配置 ---
+    PH("WIFI_SSID",          emitEsc(sys->wifi_ssid);)
+    PH("WIFI_PASS",          emitEsc(sys->wifi_pass);)
+    PH("BUZZER_STATUS",      emitStr(sys->buzzer_enabled ? I18n::get(STR_ENABLED) : I18n::get(STR_DISABLED));)
+    PH("BUZZER_CHECKED",     emitStr(sys->buzzer_enabled ? "checked" : "");)
+    PH("VOLUME_VALUE",       emitNum(sys->buzzer_volume);)
+    PH("VOLUME_LEVEL",       do { snprintf(tmp, sizeof(tmp), "%d%%", sys->buzzer_volume); emitStr(tmp); } while(0))
+    PH("LIGHT_VALUE",        emitNum(sys->led_brightness);)
+    PH("LIGHT_BRIGHTNESS",   do { snprintf(tmp, sizeof(tmp), "%d%%", sys->led_brightness); emitStr(tmp); } while(0))
+    PH("HID_CHECKED",        emitStr(sys->hid_enabled ? "checked" : "");)
+    PH("HID_MODE_MAH",       emitStr(sys->hid_report_mode == 0 ? " selected" : "");)
+    PH("HID_MODE_MWH",       emitStr(sys->hid_report_mode == 1 ? " selected" : "");)
+    PH("HID_MODE_PCT",       emitStr(sys->hid_report_mode == 2 ? " selected" : "");)
+    PH("MQTT_CHECKED",       emitStr((sys->mqtt_broker[0] != '\0' && sys->mqtt_port > 0) ? "checked" : "");)
+    PH("MQTT_BROKER",        emitEsc(sys->mqtt_broker);)
+    PH("MQTT_PORT",          emitNum(sys->mqtt_port);)
+    PH("MQTT_USERNAME",      emitEsc(sys->mqtt_username);)
+    PH("MQTT_PASSWORD",      emitEsc(sys->mqtt_password);)
+    PH("XIAOMI_CHECKED",     emitStr(sys->xiaomi_sensor_enabled ? "checked" : "");)
+    PH("XIAOMI_SECTION_DISPLAY", emitStr(g_is_new_board ? "block" : "none");)
+    PH("IP_MODE_DHCP",       emitStr(sys->use_static_ip ? "" : " selected");)
+    PH("IP_MODE_STATIC",     emitStr(sys->use_static_ip ? " selected" : "");)
+    PH("STATIC_IP_DISPLAY",  emitStr(sys->use_static_ip ? "block" : "none");)
+    PH("STATIC_IP",          emitEsc(sys->static_ip);)
+    PH("STATIC_GATEWAY",     emitEsc(sys->static_gateway);)
+    PH("STATIC_SUBNET",      emitEsc(sys->static_subnet);)
+    PH("STATIC_DNS",         emitEsc(sys->static_dns);)
+    PH("NTP_SERVER",         emitEsc(sys->ntp_server);)
+    // --- BMS 配置 ---
+    PH("CELL_COUNT",         emitNum(bms->cell_count);)
+    PH("CAPACITY",           emitNum(bms->nominal_capacity_mAh);)
+    PH("BMS_CHARGE_CURRENT", emitNum(bms->max_charge_current);)
+    PH("PWR_CHARGE_CURRENT", emitNum(pwr->max_charge_current);)
+    PH("PWR_DISCHARGE_CURRENT", emitNum(pwr->max_discharge_current);)
+    PH("BMS_CHEM_NCM",       emitStr(bms->chemistry == CHEM_NCM ? " selected" : "");)
+    PH("BMS_CHEM_LFP",       emitStr(bms->chemistry == CHEM_LFP ? " selected" : "");)
+    PH("BMS_CELL_COUNT_3",   emitStr(bms->cell_count == 3 ? " selected" : "");)
+    PH("BMS_CELL_COUNT_4",   emitStr(bms->cell_count == 4 ? " selected" : "");)
+    PH("BMS_CELL_COUNT_5",   emitStr(bms->cell_count == 5 ? " selected" : "");)
+    PH("BMS_NOMINAL_CAPACITY", emitNum(bms->nominal_capacity_mAh);)
+    PH("BMS_CELL_OV",        emitNum(bms->cell_ov_threshold);)
+    PH("BMS_CELL_UV",        emitNum(bms->cell_uv_threshold);)
+    PH("BMS_CELL_OV_RECOVER", emitNum(bms->cell_ov_recover);)
+    PH("BMS_CELL_UV_RECOVER", emitNum(bms->cell_uv_recover);)
+    PH("BMS_MAX_CHARGE",     emitNum(bms->max_charge_current);)
+    PH("BMS_MAX_DISCHARGE",  emitNum(bms->max_discharge_current);)
+    PH("BMS_SHORT_CIRCUIT",  emitNum(bms->short_circuit_threshold);)
+    PH("BMS_OVERHEAT_THRESHOLD", emitFloat1(bms->temp_overheat_threshold);)
+    PH("BMS_BALANCING_CHECKED", emitStr(bms->balancing_enabled ? "checked" : "");)
+    PH("BMS_BALANCING_DIFF", emitFloat1(bms->balancing_voltage_diff);)
+    // --- Power 配置 ---
+    PH("POWER_MAX_CHARGE",   emitNum(pwr->max_charge_current);)
+    PH("POWER_CHARGE_VOLTAGE", emitNum(pwr->charge_voltage_limit);)
+    PH("POWER_CHARGE_SOC_START", emitFloat0(pwr->charge_soc_start);)
+    PH("POWER_CHARGE_SOC_STOP",  emitFloat0(pwr->charge_soc_stop);)
+    PH("POWER_MAX_DISCHARGE", emitNum(pwr->max_discharge_current);)
+    PH("POWER_DISCHARGE_SOC_STOP", emitFloat0(pwr->discharge_soc_stop);)
+    PH("POWER_HYBRID_CHECKED", emitStr(pwr->enable_hybrid_boost ? "checked" : "");)
+    PH("POWER_VSYS_MIN",     emitNum(pwr->vsys_min_mV);)
+    PH("POWER_OVER_CURRENT", emitNum(pwr->over_current_threshold);)
+    PH("POWER_OVER_TEMP",    emitFloat1(pwr->over_temp_threshold);)
+    PH("POWER_CHARGE_TEMP_HIGH", emitFloat1(pwr->charge_temp_high_limit);)
+    PH("POWER_CHARGE_TEMP_LOW",  emitFloat1(pwr->charge_temp_low_limit);)
+    // --- OTA ---
+    PH("FIRMWARE_VERSION",
+      if (!isConfigMode && statePtr != nullptr) emitEsc(statePtr->system.firmware_version);
+      else emitStr("Config Mode");)
+    PH("FREE_SKETCH_SPACE",  emitLong(ESP.getFreeSketchSpace() / 1024);)
+    PH("FLASH_SIZE",         emitLong(ESP.getFlashChipSize() / (1024 * 1024));)
+
+    #undef PH
+    return 0;
+  }
+
+  size_t fill(uint8_t* data, size_t len) {
+    if (!len) return RESPONSE_TRY_AGAIN;
+    size_t used = 0;
+    while (used < len) {
+      if (remaining) {
+        const size_t n = std::min<size_t>(remaining, len - used);
+        memcpy(data + used, pending, n);
+        used += n;
+        pending += n;
+        remaining -= n;
+      } else if (attr) {
+        nextAttr();
+      } else if (windowIndex < windowCount) {
+        nextWindow();
+      } else if (!*pos) {
+        break;
+      } else if (*pos == '%') {
+        const size_t n = emitPlaceholder();
+        if (n) pos += n;
+        else data[used++] = *pos++;
+      } else {
+        pending = pos;
+        remaining = strcspn(pos, "%");
+        pos += remaining;
+      }
+    }
+    return used;
+  }
+};
 
 void WebServer::renderSPA(AsyncWebServerRequest* request) {
-  const Configuration* sysConfig = configManager->getSystemConfig();
-  const BMS_Config_t* bmsConfig = configManager->getBMSConfig();
-  const Power_Config_t* powerConfig = configManager->getPowerConfig();
-
-  bool isConfigMode = (systemManager == nullptr);
-  const System_Global_State* statePtr = nullptr;
-  if (!isConfigMode) {
-    statePtr = &systemManager->getGlobalState();
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  if (heap_caps_get_free_size(caps) < 16384 || heap_caps_get_largest_free_block(caps) < 4096) {
+    request->send(503, "text/plain", "Low internal memory");
+    return;
   }
+  auto st = std::make_shared<SpaRenderState>();
+  st->sys = configManager->getSystemConfig();
+  st->bms = configManager->getBMSConfig();
+  st->pwr = configManager->getPowerConfig();
+  st->isConfigMode = systemManager == nullptr;
+  st->statePtr = st->isConfigMode ? nullptr : &systemManager->getGlobalState();
+  if (!st->isConfigMode) st->snapshotWindows(*configManager);
 
-  // CSS（从 PROGMEM 拼接到 RAM）
-  size_t cssLen = strlen_P(COMMON_CSS) + strlen_P(CONFIG_CSS) + strlen_P(OTA_CSS) + strlen_P(WIZARD_CSS);
-  char* cssBuf = new char[cssLen + 1];
-  cssBuf[0] = '\0';
-  strcat_P(cssBuf, COMMON_CSS);
-  strcat_P(cssBuf, CONFIG_CSS);
-  strcat_P(cssBuf, OTA_CSS);
-  strcat_P(cssBuf, WIZARD_CSS);
-  // JS
-  size_t jsLen = strlen_P(SPA_PAGE_JS);
-  char* jsBuf = new char[jsLen + 1];
-  jsBuf[0] = '\0';
-  strcat_P(jsBuf, SPA_PAGE_JS);
-  // 充电窗口 + cell_count 注入脚本
-  String windowsJson = isConfigMode ? "[]" : buildChargingWindowsJson(powerConfig->charging_windows, powerConfig->charging_window_count);
-  size_t injLen = windowsJson.length() + 128;
-  char* injectBuf = new char[injLen];
-  snprintf(injectBuf, injLen,
-    "<script>window.CONFIG_MODE=%d;window.CURLANG='%s';window.CELL_COUNT=%d;window.IW=%s;</script>",
-    isConfigMode ? 1 : 0, I18n::getLangCode(),
-    isConfigMode ? 3 : bmsConfig->cell_count,
-    windowsJson.c_str());
-
-  // 临时缓冲区（esc 需容纳最长字段 64 字符全转义的最坏情况 64×6=384）
-  char esc[512];
-  char tmp[64];
-
-  // ---- 将模板从 PROGMEM 复制到 RAM，后续用 strstr 做占位符匹配 ----
-  size_t tplLen = strlen_P(SPA_PAGE_TEMPLATE);
-  char* tpl = new char[tplLen + 1];
-  memcpy_P(tpl, SPA_PAGE_TEMPLATE, tplLen + 1);
-
-  // 输出缓冲区：模板 + CSS/JS + 替换值余量
-  size_t outCap = tplLen + cssLen + jsLen + 16384;
-  char* out = new char[outCap];
-  size_t j = 0;
-
-  // 追加辅助宏（C++11 兼容，不使用泛型 lambda）
-  #define AP_S(s) do { size_t _l = strlen(s); if (j + _l < outCap) { memcpy(out+j, s, _l); j += _l; } } while(0)
-  #define AP_V(s) do { escapeHtmlAttr(s, esc, sizeof(esc)); AP_S(esc); } while(0)
-  #define AP_N(v) do { snprintf(tmp, sizeof(tmp), "%d", (int)(v)); AP_S(tmp); } while(0)
-  #define AP_F(v) do { snprintf(tmp, sizeof(tmp), "%.1f", (float)(v)); AP_S(tmp); } while(0)
-  #define AP_L(v) do { snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)(v)); AP_S(tmp); } while(0)
-
-  // 单遍扫描：从 pos 开始，找到下一个 % 或特殊标签，输出前缀 + 替换值
-  const char* pos = tpl;
-
-  while (*pos && j + 512 < outCap) {
-    // 检查特殊标签：匹配开标签，注入完整内容，闭合标签自然跳过
-    if (pos[0] == '<') {
-      if (strncmp(pos, "<style id=\"dynamic-css\">", 24) == 0) {
-        AP_S("<style>"); AP_S(cssBuf); AP_S("</style>");
-        pos += 32; continue;
-      }
-      if (strncmp(pos, "<script id=\"dynamic-js\">", 24) == 0) {
-        AP_S("<script>"); AP_S(jsBuf); AP_S("</script>");
-        pos += 33; continue;
-      }
-      if (strncmp(pos, "</head>", 7) == 0) {
-        AP_S(injectBuf); AP_S("</head>");
-        pos += 7; continue;
-      }
-    }
-
-    // 检查 %...% 占位符
-    if (pos[0] == '%') {
-      // 匹配辅助：检查 pos 是否以 "%name%" 开头，是则执行 body 并 continue
-      #define TRY_PH(name, body) \
-        if (strncmp(pos, "%" name "%", strlen(name) + 2) == 0) { body; pos += strlen(name) + 2; continue; }
-
-      // --- 系统配置 ---
-      TRY_PH("WIFI_SSID",          AP_V(sysConfig->wifi_ssid))
-      TRY_PH("WIFI_PASS",           AP_V(sysConfig->wifi_pass[0] ? sysConfig->wifi_pass : ""))
-      TRY_PH("BUZZER_STATUS",       AP_S(sysConfig->buzzer_enabled ? I18n::get(STR_ENABLED) : I18n::get(STR_DISABLED)))
-      TRY_PH("BUZZER_CHECKED",      AP_S(sysConfig->buzzer_enabled ? "checked" : ""))
-      TRY_PH("VOLUME_VALUE",        AP_N(sysConfig->buzzer_volume))
-      TRY_PH("VOLUME_LEVEL",        do { snprintf(tmp, sizeof(tmp), "%d%%", sysConfig->buzzer_volume); AP_S(tmp); } while(0))
-      TRY_PH("LIGHT_VALUE",         AP_N(sysConfig->led_brightness))
-      TRY_PH("LIGHT_BRIGHTNESS",    do { snprintf(tmp, sizeof(tmp), "%d%%", sysConfig->led_brightness); AP_S(tmp); } while(0))
-      TRY_PH("HID_CHECKED",         AP_S(sysConfig->hid_enabled ? "checked" : ""))
-      TRY_PH("HID_MODE_MAH",        AP_S(sysConfig->hid_report_mode == 0 ? " selected" : ""))
-      TRY_PH("HID_MODE_MWH",        AP_S(sysConfig->hid_report_mode == 1 ? " selected" : ""))
-      TRY_PH("HID_MODE_PCT",        AP_S(sysConfig->hid_report_mode == 2 ? " selected" : ""))
-      TRY_PH("MQTT_CHECKED",        AP_S((sysConfig->mqtt_broker[0] != '\0' && sysConfig->mqtt_port > 0) ? "checked" : ""))
-      TRY_PH("MQTT_BROKER",         AP_V(sysConfig->mqtt_broker))
-      TRY_PH("MQTT_PORT",           AP_N(sysConfig->mqtt_port))
-      TRY_PH("MQTT_USERNAME",       AP_V(sysConfig->mqtt_username))
-      TRY_PH("MQTT_PASSWORD",       AP_V(sysConfig->mqtt_password))
-      TRY_PH("XIAOMI_CHECKED",      AP_S(sysConfig->xiaomi_sensor_enabled ? "checked" : ""))
-      TRY_PH("XIAOMI_SECTION_DISPLAY", AP_S(g_is_new_board ? "block" : "none"))
-      TRY_PH("IP_MODE_DHCP",        AP_S(sysConfig->use_static_ip ? "" : " selected"))
-      TRY_PH("IP_MODE_STATIC",      AP_S(sysConfig->use_static_ip ? " selected" : ""))
-      TRY_PH("STATIC_IP_DISPLAY",   AP_S(sysConfig->use_static_ip ? "block" : "none"))
-      TRY_PH("STATIC_IP",           AP_V(sysConfig->static_ip))
-      TRY_PH("STATIC_GATEWAY",      AP_V(sysConfig->static_gateway))
-      TRY_PH("STATIC_SUBNET",       AP_V(sysConfig->static_subnet))
-      TRY_PH("STATIC_DNS",          AP_V(sysConfig->static_dns))
-      TRY_PH("NTP_SERVER",          AP_V(sysConfig->ntp_server))
-      // --- BMS 配置 ---
-      TRY_PH("CELL_COUNT",          AP_N(bmsConfig->cell_count))
-      TRY_PH("CAPACITY",            AP_N(bmsConfig->nominal_capacity_mAh))
-      TRY_PH("BMS_CHARGE_CURRENT",  AP_N(bmsConfig->max_charge_current))
-      TRY_PH("PWR_CHARGE_CURRENT",  AP_N(powerConfig->max_charge_current))
-      TRY_PH("PWR_DISCHARGE_CURRENT", AP_N(powerConfig->max_discharge_current))
-      TRY_PH("BMS_CHEM_NCM",        AP_S(bmsConfig->chemistry == CHEM_NCM ? " selected" : ""))
-      TRY_PH("BMS_CHEM_LFP",        AP_S(bmsConfig->chemistry == CHEM_LFP ? " selected" : ""))
-      TRY_PH("BMS_CELL_COUNT_3",    AP_S(bmsConfig->cell_count == 3 ? " selected" : ""))
-      TRY_PH("BMS_CELL_COUNT_4",    AP_S(bmsConfig->cell_count == 4 ? " selected" : ""))
-      TRY_PH("BMS_CELL_COUNT_5",    AP_S(bmsConfig->cell_count == 5 ? " selected" : ""))
-      TRY_PH("BMS_NOMINAL_CAPACITY", AP_N(bmsConfig->nominal_capacity_mAh))
-      TRY_PH("BMS_CELL_OV",         AP_N(bmsConfig->cell_ov_threshold))
-      TRY_PH("BMS_CELL_UV",         AP_N(bmsConfig->cell_uv_threshold))
-      TRY_PH("BMS_CELL_OV_RECOVER", AP_N(bmsConfig->cell_ov_recover))
-      TRY_PH("BMS_CELL_UV_RECOVER", AP_N(bmsConfig->cell_uv_recover))
-      TRY_PH("BMS_MAX_CHARGE",      AP_N(bmsConfig->max_charge_current))
-      TRY_PH("BMS_MAX_DISCHARGE",   AP_N(bmsConfig->max_discharge_current))
-      TRY_PH("BMS_SHORT_CIRCUIT",   AP_N(bmsConfig->short_circuit_threshold))
-      TRY_PH("BMS_OVERHEAT_THRESHOLD", AP_F(bmsConfig->temp_overheat_threshold))
-      TRY_PH("BMS_BALANCING_CHECKED", AP_S(bmsConfig->balancing_enabled ? "checked" : ""))
-      TRY_PH("BMS_BALANCING_DIFF",  AP_F(bmsConfig->balancing_voltage_diff))
-      // --- Power 配置 ---
-      TRY_PH("POWER_MAX_CHARGE",    AP_N(powerConfig->max_charge_current))
-      TRY_PH("POWER_CHARGE_VOLTAGE", AP_N(powerConfig->charge_voltage_limit))
-      TRY_PH("POWER_CHARGE_SOC_START", do { snprintf(tmp, sizeof(tmp), "%.0f", powerConfig->charge_soc_start); AP_S(tmp); } while(0))
-      TRY_PH("POWER_CHARGE_SOC_STOP", do { snprintf(tmp, sizeof(tmp), "%.0f", powerConfig->charge_soc_stop); AP_S(tmp); } while(0))
-      TRY_PH("POWER_MAX_DISCHARGE", AP_N(powerConfig->max_discharge_current))
-      TRY_PH("POWER_DISCHARGE_SOC_STOP", do { snprintf(tmp, sizeof(tmp), "%.0f", powerConfig->discharge_soc_stop); AP_S(tmp); } while(0))
-      TRY_PH("POWER_HYBRID_CHECKED", AP_S(powerConfig->enable_hybrid_boost ? "checked" : ""))
-      TRY_PH("POWER_VSYS_MIN",      AP_N(powerConfig->vsys_min_mV))
-      TRY_PH("POWER_OVER_CURRENT",  AP_N(powerConfig->over_current_threshold))
-      TRY_PH("POWER_OVER_TEMP",     AP_F(powerConfig->over_temp_threshold))
-      TRY_PH("POWER_CHARGE_TEMP_HIGH", AP_F(powerConfig->charge_temp_high_limit))
-      TRY_PH("POWER_CHARGE_TEMP_LOW", AP_F(powerConfig->charge_temp_low_limit))
-      // --- OTA ---
-      TRY_PH("FIRMWARE_VERSION",
-        if (!isConfigMode && statePtr != nullptr) AP_V(statePtr->system.firmware_version);
-        else AP_S("Config Mode");
-      )
-      TRY_PH("FREE_SKETCH_SPACE",   AP_L(ESP.getFreeSketchSpace() / 1024))
-      TRY_PH("FLASH_SIZE",          AP_L(ESP.getFlashChipSize() / (1024 * 1024)))
-
-      #undef TRY_PH
-
-      // 未知占位符：原样输出 %
-      out[j++] = *pos++;
-      continue;
-    }
-
-    // 普通字符
-    out[j++] = *pos++;
+  AsyncWebServerResponse* resp = request->beginChunkedResponse("text/html",
+    [st](uint8_t* data, size_t len, size_t) -> size_t {
+      return st->fill(data, len);
+    });
+  if (!resp) {
+    request->send(503, "text/plain", "Page unavailable");
+    return;
   }
-
-  out[j] = '\0';
-
-  #undef AP_S
-  #undef AP_V
-  #undef AP_N
-  #undef AP_F
-  #undef AP_L
-
-  AsyncWebServerResponse* resp = request->beginResponse(200, "text/html", out);
+  const char* wsToken = sessionTokenFromRequest(request);
+  strlcpy(st->token, wsToken ? wsToken : createSession(), sizeof(st->token));
   resp->addHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  resp->addHeader("X-Frame-Options", "DENY");
   request->send(resp);
-
-  delete[] cssBuf;
-  delete[] jsBuf;
-  delete[] injectBuf;
-  delete[] tpl;
-  delete[] out;
 }
 
 // =============================================================================
@@ -1320,20 +1584,32 @@ void WebServer::handleSaveConfig(AsyncWebServerRequest* request) {
     }
   }
 
-  // 字段级校验错误收集
+  // 字段级校验错误收集 + 统一提交（ConfigManager 整体校验、整体持久化）
   DynamicJsonDocument errorDoc(2048);
-  if (!updateConfigurationFromRequest(doc, errorDoc)) {
-    errorDoc["success"] = false;
-    if (!errorDoc.containsKey("message")) {
-      errorDoc["message"] = "Configuration validation failed";
+  ConfigCommitResult commitResult;
+  memset(&commitResult, 0, sizeof(commitResult));
+  if (!updateConfigurationFromRequest(doc, errorDoc, commitResult)) {
+    if (errorDoc["errors"].size() > 0) {
+      errorDoc["success"] = false;
+      if (!errorDoc.containsKey("message")) {
+        errorDoc["message"] = "Configuration validation failed";
+      }
+      String response;
+      serializeJson(errorDoc, response);
+      request->send(400, "application/json", response);
+    } else if (commitResult.persistence_failed) {
+      sendErrorResponse(request, "Failed to save configuration to flash", 500);
+    } else {
+      errorDoc["success"] = false;
+      errorDoc["message"] = "Configuration rejected by ConfigManager validation";
+      String response;
+      serializeJson(errorDoc, response);
+      request->send(400, "application/json", response);
     }
-    String response;
-    serializeJson(errorDoc, response);
-    request->send(400, "application/json", response);
     return;
   }
 
-  // 配置校验通过，保存访问凭证（如有）
+  // 配置已整体提交成功，再写访问账户，避免账户已设而配置未存的中间态
   if (authUser && authPass) {
     if (!configManager->setWebCredentials(authUser, authPass)) {
       sendErrorResponse(request, "Failed to save access account", 500);
@@ -1342,20 +1618,16 @@ void WebServer::handleSaveConfig(AsyncWebServerRequest* request) {
     DBG.println(F("[WebServer] Web access credentials set via config wizard"));
   }
 
-  if (!configManager->saveConfiguration()) {
-    sendErrorResponse(request, "Failed to save configuration to flash", 500);
-    return;
-  }
-
   DBG.println(F("Configuration saved successfully"));
   
   StaticJsonDocument<256> responseDoc;
   responseDoc["success"] = true;
   
   if (isConfigMode) {
-    // 配置模式：需要重启才能应用配置
-    responseDoc["message"] = "Configuration saved successfully. Device will reboot...";
+    // 配置模式：需要重启才能应用配置（设备即将自动重启）
+    responseDoc["message"] = I18n::get(STR_CFG_SAVED);
     responseDoc["restart_required"] = true;
+    responseDoc["auto_restart"] = true;
 
     char responseBuffer[512];
     serializeJson(responseDoc, responseBuffer);
@@ -1369,32 +1641,37 @@ void WebServer::handleSaveConfig(AsyncWebServerRequest* request) {
     DBG.println(F("==========================================="));
 
     ESP.restart();
-  } else if (chemistry_change_pending_) {
-    // 化学类型变更：重置电池学习数据（SOH/循环/库仑计基准全部失效）并重启，
+  } else if (commitResult.chemistry_changed) {
+    // 化学类型变更：提交成功后才重置电池学习数据（保存失败不在此路径）并重启，
     // 重启后 setup() 按新 chemistry 实例化正确子类
-    chemistry_change_pending_ = false;
     DBG.println(F("[WebServer] Chemistry changed - resetting battery data & rebooting"));
     EventBus::getInstance().publish(EVT_BMS_RESET_BATTERY_DATA, nullptr);  // 同步执行
 
-    responseDoc["message"] = "Battery chemistry changed. Battery data reset. Device will reboot...";
+    responseDoc["message"] = I18n::get(STR_CFG_CHEM_CHANGED);
     responseDoc["restart_required"] = true;
+    responseDoc["auto_restart"] = true;
     char responseBuffer[512];
     serializeJson(responseDoc, responseBuffer);
     request->send(200, "application/json", responseBuffer);
     delay(100);
     ESP.restart();
   } else {
-    // 正常运行模式：热更新，不需要重启
-    // 事件已经通过 updateSystemConfig/updateBMSConfig/updatePowerConfig 发布
-    // SystemManagement 和 WiFiManager 会通过事件监听自动应用配置
-    responseDoc["message"] = "Configuration saved and applied successfully";
-    responseDoc["restart_required"] = false;
+    // 正常运行模式：热更新项已即时生效；需重启项（如 MQTT）由用户手动重启，
+    // 设备不会自动重启
+    responseDoc["message"] = commitResult.restart_required
+        ? I18n::get(STR_CFG_SAVED) : I18n::get(STR_CFG_SAVED_APPLIED);
+    responseDoc["restart_required"] = commitResult.restart_required;
+    responseDoc["auto_restart"] = false;
+    responseDoc["network_reconnect_required"] = commitResult.network_reconnect_required;
+    responseDoc["applied_immediately"] = commitResult.applied_immediately;
     
     char responseBuffer[512];
     serializeJson(responseDoc, responseBuffer);
     request->send(200, "application/json", responseBuffer);
     
-    DBG.println(F("Configuration applied via hot update (no restart required)"));
+    DBG.println(commitResult.restart_required
+        ? F("Configuration committed, manual restart required")
+        : F("Configuration applied via hot update (no restart required)"));
   }
   return;
 }
@@ -1423,7 +1700,7 @@ void WebServer::sendConfigModeResponse(AsyncWebServerRequest* request) {
 // Configuration Update Logic
 // =============================================================================
 
-bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocument& errorDoc) {
+bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocument& errorDoc, ConfigCommitResult& commitResult) {
   DBG.println(F("Updating configuration from JSON"));
 
   // 字段级错误收集：非法字段显式报错并拒绝整个请求，不再 silent ignore
@@ -1434,10 +1711,11 @@ bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocu
     e["message"] = message;
   };
 
-  // 创建临时配置副本，避免直接修改内部配置导致变化检测失败
-  Configuration tempSysConfig = *configManager->getSystemConfig();
-  BMS_Config_t tempBmsConfig = *configManager->getBMSConfig();
-  Power_Config_t tempPowerConfig = *configManager->getPowerConfig();
+  // 一致快照：三组候选配置取自同一时刻，避免并发提交造成新旧拼接
+  Configuration tempSysConfig;
+  BMS_Config_t tempBmsConfig;
+  Power_Config_t tempPowerConfig;
+  configManager->snapshotConfigurations(tempSysConfig, tempBmsConfig, tempPowerConfig);
 
   // Update System Configuration
   if (doc.containsKey("system")) {
@@ -1547,7 +1825,6 @@ bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocu
   }
 
   // Update BMS Configuration
-  chemistry_change_pending_ = false;  // 每次请求重置
   if (doc.containsKey("bms")) {
     JsonVariantConst bms = doc["bms"];
 
@@ -1567,7 +1844,6 @@ bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocu
 
       if (chem_new != tempBmsConfig.chemistry) {
         tempBmsConfig.chemistry = chem_new;
-        chemistry_change_pending_ = true;
         // 请求未携带新阈值时自动填入目标化学推荐值（拒绝混搭旧阈值）
         const ChemistryLimits& NL = getChemistryLimits((BatteryChemistry_t)chem_new);
         if (!bms.containsKey("cell_ov_threshold")) tempBmsConfig.cell_ov_threshold = NL.recommended_ov_mV;
@@ -1703,53 +1979,105 @@ bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocu
     }
 
     // ========== 处理时间窗口配置 ==========
-    if (pwr.containsKey("charging_windows") && pwr.containsKey("charging_window_count")) {
-      JsonArrayConst windowsArray = pwr["charging_windows"].as<JsonArrayConst>();
-      uint8_t windowCount = pwr["charging_window_count"];
-      
-      DBG.printf_P(PSTR("[Config] Processing %d charging windows\n"), windowCount);
-      
-      // 首先清空所有时间窗口
-      memset(tempPowerConfig.charging_windows, 0, sizeof(tempPowerConfig.charging_windows));
-      tempPowerConfig.charging_window_count = 0;
-      
-      // 解析并保存有效的时间窗口（最多 5 个）
-      uint8_t validWindowCount = 0;
-      for (size_t i = 0; i < windowsArray.size() && validWindowCount < 5; i++) {
-        JsonObjectConst window = windowsArray[i].as<JsonObjectConst>();
-        
-        if (window.containsKey("day_mask") &&
-            window.containsKey("start_hour") &&
-            window.containsKey("end_hour")) {
-          
-          uint8_t dayMask = window["day_mask"];
-          uint8_t startHour = window["start_hour"];
-          uint8_t endHour = window["end_hour"];
-          
-          // 验证数据有效性
-          if (dayMask > 0 && dayMask <= 127 &&  // 至少有一天，且不超过 7 位
-              startHour < 24 && endHour <= 24 &&  // 小时范围有效
-              startHour < endHour) {  // 开始时间必须小于结束时间
-            
-            tempPowerConfig.charging_windows[validWindowCount].day_mask = dayMask;
-            tempPowerConfig.charging_windows[validWindowCount].start_hour = startHour;
-            tempPowerConfig.charging_windows[validWindowCount].end_hour = endHour;
-            
-            validWindowCount++;
+    // 非法输入一律字段级报错并整体拒绝，不静默转换为 0 窗口（0 窗口=全天允许充电）
+    if (pwr.containsKey("charging_windows") || pwr.containsKey("charging_window_count")) {
+      if (!pwr.containsKey("charging_windows") || !pwr.containsKey("charging_window_count")) {
+        addError("power.charging_window_count",
+                 "charging_windows and charging_window_count must be provided together");
+      } else if (!pwr["charging_windows"].is<JsonArrayConst>()) {
+        addError("power.charging_windows", "must be an array");
+      } else if (!pwr["charging_window_count"].is<int>()) {
+        addError("power.charging_window_count", "must be an integer 0-5");
+      } else {
+        JsonArrayConst windowsArray = pwr["charging_windows"].as<JsonArrayConst>();
+        int declaredCount = pwr["charging_window_count"];
+        if (declaredCount < 0 || declaredCount > 5) {
+          addError("power.charging_window_count", "must be 0-5");
+        } else if (windowsArray.size() != (size_t)declaredCount) {
+          addError("power.charging_window_count", "must equal charging_windows array length");
+        } else {
+          DBG.printf_P(PSTR("[Config] Processing %d charging windows\n"), declaredCount);
 
-            DBG.printf_P(PSTR("[Config] Window %d: mask=0x%02X, %02d:00-%02d:00\n"),
-                           validWindowCount, dayMask, startHour, endHour);
-          } else {
-            DBG.printf_P(PSTR("[Config] Invalid window %d: mask=%d, %d:00-%d:00\n"),
-                           i, dayMask, startHour, endHour);
-            addError("power.charging_windows", "invalid window: day_mask 1-127, start_hour < end_hour <= 24");
+          memset(tempPowerConfig.charging_windows, 0, sizeof(tempPowerConfig.charging_windows));
+          tempPowerConfig.charging_window_count = 0;
+
+          uint8_t validWindowCount = 0;
+          for (size_t i = 0; i < windowsArray.size(); i++) {
+            JsonObjectConst window = windowsArray[i].as<JsonObjectConst>();
+            char fieldBuf[48];
+            if (window.isNull()) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u]", (unsigned)i);
+              addError(fieldBuf, "window must be an object");
+              continue;
+            }
+
+            bool windowOk = true;
+            int dayMask = -1, startHour = -1, endHour = -1;
+
+            if (!window.containsKey("day_mask")) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].day_mask", (unsigned)i);
+              addError(fieldBuf, "required");
+              windowOk = false;
+            } else if (!window["day_mask"].is<int>()) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].day_mask", (unsigned)i);
+              addError(fieldBuf, "must be an integer");
+              windowOk = false;
+            } else {
+              dayMask = window["day_mask"].as<int>();
+              if (dayMask < 1 || dayMask > 127) {
+                snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].day_mask", (unsigned)i);
+                addError(fieldBuf, "must be 1-127");
+                windowOk = false;
+              }
+            }
+            if (!window.containsKey("start_hour")) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].start_hour", (unsigned)i);
+              addError(fieldBuf, "required");
+              windowOk = false;
+            } else if (!window["start_hour"].is<int>()) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].start_hour", (unsigned)i);
+              addError(fieldBuf, "must be an integer");
+              windowOk = false;
+            } else {
+              startHour = window["start_hour"].as<int>();
+              if (startHour < 0 || startHour > 23) {
+                snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].start_hour", (unsigned)i);
+                addError(fieldBuf, "must be 0-23");
+                windowOk = false;
+              }
+            }
+            if (!window.containsKey("end_hour")) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].end_hour", (unsigned)i);
+              addError(fieldBuf, "required");
+              windowOk = false;
+            } else if (!window["end_hour"].is<int>()) {
+              snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].end_hour", (unsigned)i);
+              addError(fieldBuf, "must be an integer");
+              windowOk = false;
+            } else {
+              endHour = window["end_hour"].as<int>();
+              if (endHour < 0 || endHour > 24) {
+                snprintf(fieldBuf, sizeof(fieldBuf), "power.charging_windows[%u].end_hour", (unsigned)i);
+                addError(fieldBuf, "must be 0-24");
+                windowOk = false;
+              }
+            }
+
+            // start<end 同日窗口；start>end 跨午夜窗口；start==end 全天窗口
+            if (windowOk) {
+              tempPowerConfig.charging_windows[validWindowCount].day_mask = (uint8_t)dayMask;
+              tempPowerConfig.charging_windows[validWindowCount].start_hour = (uint8_t)startHour;
+              tempPowerConfig.charging_windows[validWindowCount].end_hour = (uint8_t)endHour;
+              validWindowCount++;
+              DBG.printf_P(PSTR("[Config] Window %d: mask=0x%02X, %02d:00-%02d:00\n"),
+                             validWindowCount, dayMask, startHour, endHour);
+            }
           }
+
+          tempPowerConfig.charging_window_count = validWindowCount;
+          DBG.printf_P(PSTR("[Config] Total valid charging windows: %d\n"), validWindowCount);
         }
       }
-      
-      // 更新实际窗口数量
-      tempPowerConfig.charging_window_count = validWindowCount;
-      DBG.printf_P(PSTR("[Config] Total valid charging windows: %d\n"), validWindowCount);
     }
     // ======================================
     
@@ -1769,24 +2097,10 @@ bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocu
   }
 
   // ========== 统一提交阶段 ==========
-  bool success = true;
-  if (doc.containsKey("system") && !configManager->updateSystemConfig(tempSysConfig, false)) {
-    DBG.println(F("Error: Failed to update system config"));
-    success = false;
-  }
-  if (doc.containsKey("bms") && !configManager->updateBMSConfig(tempBmsConfig, false)) {
-    DBG.println(F("Error: Failed to update BMS config"));
-    success = false;
-  }
-  // 化学切换自动派生了 charge_voltage_limit，即使请求未携带 power 段也必须提交，
-  // 否则 NVS 中残留旧化学的充电电压（如 NCM 12450mV 灌 3S LFP），重启后过充
-  if ((doc.containsKey("power") || chemistry_change_pending_) &&
-      !configManager->updatePowerConfig(tempPowerConfig, false)) {
-    DBG.println(F("Error: Failed to update power config"));
-    success = false;
-  }
-  if (!success) {
-    errorDoc["message"] = "Configuration rejected by ConfigManager validation";
+  // 三组候选配置整体交给 ConfigManager：全部校验（含交叉校验）通过后
+  // 一次性持久化并更新运行时配置，任一失败则运行时配置原样不动
+  if (!configManager->commitConfiguration(tempSysConfig, tempBmsConfig, tempPowerConfig, commitResult)) {
+    DBG.println(F("Error: Configuration commit failed (validation or persist)"));
     return false;
   }
 
@@ -1802,7 +2116,7 @@ bool WebServer::updateConfigurationFromRequest(const JsonDocument& doc, JsonDocu
   }
   // =================================
 
-  DBG.println(F("All configs updated successfully"));
+  DBG.println(F("All configs committed successfully"));
   return true;
 }
 
@@ -2060,8 +2374,14 @@ void WebServer::handleCalibrationPost(AsyncWebServerRequest* request) {
     return;
   }
 
+  for (JsonVariantConst value : calArray) {
+    if (!value.is<int>() || value.as<int>() < ADC_CAL_MIN_VALUE || value.as<int>() > ADC_CAL_MAX_VALUE) {
+      sendErrorResponse(request, "Invalid calibration coefficient", 400);
+      return;
+    }
+  }
   for (uint8_t i = 0; i < ADC_CAL_PIN_COUNT; i++) {
-    systemManager->setADCCalibration(ADC_CAL_PINS[i], (uint8_t)calArray[i]);
+    systemManager->setADCCalibration(ADC_CAL_PINS[i], calArray[i].as<uint8_t>());
   }
 
   StaticJsonDocument<128> resp;
@@ -2127,7 +2447,8 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
   static bool    otaRejected = false;
   static size_t  lastPrint = 0;
   static size_t  totalBytes = 0;
-  static uint8_t otaBuf[8192];
+  constexpr size_t otaCapacity = 8192;
+  static uint8_t* otaBuf = nullptr;
   static size_t  otaBufLen = 0;
 
   const size_t prefixLen = strlen(EXPECTED_SIG_PREFIX);
@@ -2140,6 +2461,10 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
     return;
   }
 
+  // 看门狗说明：OTA 运行在 async_tcp 任务，loopTask 由 core 主循环每次 loop() 前
+  // 自动喂狗（enableLoopWDT）；flash 页擦除单次停顿 ~50ms，远低于任务 WDT 5s 超时
+  // （与标准 ArduinoOTA 相同的 SDK 行为），无需跨任务喂狗
+
   if (!index) {
     otaVerified = false;
     otaRejected = false;
@@ -2147,6 +2472,14 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
     totalBytes = 0;
     otaBufLen = 0;
     s_otaSuccess = false;
+    if (!otaBuf) {
+      otaBuf = (uint8_t*)heap_caps_malloc_prefer(otaCapacity, 2,
+          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (!otaBuf) {
+        otaRejected = true;
+        return;
+      }
+    }
 
     uint32_t maxSketchSpace = ESP.getFreeSketchSpace();
     if (maxSketchSpace == 0) {
@@ -2161,6 +2494,10 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
       systemManager->saveAllData();
     }
 
+    // BLE 栈常驻时归还 ~85K 内部 RAM 给 OTA 写入；立牌后由 loop 执行拆栈，
+    // 上传中止不重启的场景由 bridge 侧 2 分钟超时或结果回调解锁
+    miotBeaconForceStackDown();
+
     if (!Update.begin(safeSize)) {
       DBG.print(F("OTA ERROR: Update.begin() 失败："));
       DBG.println(Update.errorString());
@@ -2169,13 +2506,13 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
     }
   }
 
-  if (otaRejected) return;
+  if (otaRejected || !otaBuf) return;
   if (len == 0 && !final) return;
 
   // === 阶段 A：签名验证前，缓冲数据 ===
   if (!otaVerified) {
     // 追加到缓冲区（不超过 8KB）
-    size_t remaining = sizeof(otaBuf) - otaBufLen;
+    size_t remaining = otaCapacity - otaBufLen;
     size_t copyLen = (len < remaining) ? len : remaining;
     if (copyLen > 0) memcpy(otaBuf + otaBufLen, data, copyLen);
     otaBufLen += copyLen;
@@ -2241,7 +2578,7 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
       break;
     }
 
-    if (!otaVerified && otaBufLen >= sizeof(otaBuf) && !final) {
+    if (!otaVerified && otaBufLen >= otaCapacity && !final) {
       DBG.printf_P(PSTR("OTA REJECT: 缓冲区已满(%u 字节)未找到签名\n"), (unsigned)otaBufLen);
       otaRejected = true;
       Update.abort();
@@ -2272,6 +2609,7 @@ void WebServer::handleFirmwareUpload(AsyncWebServerRequest* request, String file
     DBG.printf_P(PSTR("OTA: 写入完成，共 %lu KB\n"), totalBytes / 1024);
     if (Update.end(true)) {
       s_otaSuccess = true;
+      CrashRing::push(CrashRing::TAG_OTA);
       DBG.println(F("OTA 成功！即将重启..."));
       const esp_partition_t* bootPart = esp_ota_get_boot_partition();
       if (bootPart) DBG.printf_P(PSTR("OTA: 启动分区已切换至 %s @ 0x%06X\n"), bootPart->label, bootPart->address);
@@ -2302,7 +2640,7 @@ void WebServer::handleWebhookPresets(AsyncWebServerRequest* request) {
     }
   }
 
-  DynamicJsonDocument doc(8192);
+  DynamicJsonDocument doc(WH_JSON_DOC_SIZE);
   JsonArray arr = doc.createNestedArray("presets");
   uint8_t count = getWebhookPresetCount();
   for (uint8_t i = 0; i < count; i++) {
@@ -2331,7 +2669,7 @@ void WebServer::handleWebhookGet(AsyncWebServerRequest* request) {
   }
 
   WebhookConfig_t cfg = webhookManager->getConfig();
-  DynamicJsonDocument doc(4096);
+  DynamicJsonDocument doc(WH_JSON_DOC_SIZE);
 
   doc["global_enabled"] = cfg.global_enabled;
   doc["endpoint_count"] = cfg.endpoint_count;
@@ -2394,7 +2732,7 @@ void WebServer::handleWebhookPost(AsyncWebServerRequest* request) {
     return;
   }
 
-  DynamicJsonDocument doc(4096);
+  DynamicJsonDocument doc(WH_JSON_DOC_SIZE);
   DeserializationError err = deserializeJson(doc, body);
   if (err) {
     sendErrorResponse(request, I18n::get(STR_WH_BAD_JSON), 400);
@@ -2526,16 +2864,43 @@ void WebServer::handleWebhookTest(AsyncWebServerRequest* request) {
     return;
   }
 
-  // 同步发送测试消息，返回真实 HTTP 结果（最多阻塞 WH_HTTP_TIMEOUT）
+  // 异步：仅入队立即返回，真实 HTTP 结果由前端轮询 /api/webhook/test-result
+  // （此前在 async_tcp 任务里同步做 TLS，最坏可阻塞整个 Web 服务数秒）
   String responseMsg;
-  int httpCode = 0;
-  bool success = webhookManager->sendTestNow(idx, responseMsg, httpCode);
+  bool success = webhookManager->sendTestNow(idx, responseMsg);
 
-  DynamicJsonDocument resp(512);
+  DynamicJsonDocument resp(256);
   resp["success"] = success;
-  resp["queued"] = false;
-  resp["http_code"] = httpCode;
+  resp["queued"] = success;
   resp["message"] = responseMsg;
+  String output;
+  serializeJson(resp, output);
+  request->send(200, "application/json", output);
+}
+
+void WebServer::handleWebhookTestResult(AsyncWebServerRequest* request) {
+  if (!webhookManager) {
+    sendErrorResponse(request, I18n::get(STR_WH_NOT_INIT), 503);
+    return;
+  }
+
+  uint8_t idx = 0;
+  const AsyncWebParameter* p = request->getParam("endpoint_index");
+  if (p) idx = (uint8_t)constrain(p->value().toInt(), 0, WH_MAX_ENDPOINTS - 1);
+
+  bool inProgress = false, success = false;
+  int httpCode = 0;
+  uint32_t doneMs = 0;
+  char msg[96] = {0};
+  bool found = webhookManager->getTestResult(idx, inProgress, success, httpCode, doneMs, msg, sizeof(msg));
+
+  DynamicJsonDocument resp(256);
+  resp["found"] = found;
+  resp["in_progress"] = inProgress;
+  resp["success"] = success;
+  resp["http_code"] = httpCode;
+  resp["done_ms"] = doneMs;
+  resp["message"] = msg;
   String output;
   serializeJson(resp, output);
   request->send(200, "application/json", output);

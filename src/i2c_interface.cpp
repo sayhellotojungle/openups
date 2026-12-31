@@ -3,7 +3,8 @@
 
 I2CInterface i2cInterface;
 
-I2CInterface::I2CInterface() : i2cBus(&Wire), initialized(false) {
+I2CInterface::I2CInterface() : i2cBus(&Wire), initialized(false),
+    i2cMutex(xSemaphoreCreateMutex()) {
 }
 
 bool I2CInterface::checkInitialized() {
@@ -15,6 +16,8 @@ bool I2CInterface::checkInitialized() {
 }
 
 bool I2CInterface::initialize(int sdaPin, int sclPin, uint32_t frequency) {
+    MutexGuard lock(i2cMutex, "initialize");
+    if (!lock.locked) return false;
     i2cBus->begin(sdaPin, sclPin, frequency);
     initialized = true;
     
@@ -25,6 +28,8 @@ bool I2CInterface::initialize(int sdaPin, int sclPin, uint32_t frequency) {
 }
 
 bool I2CInterface::isDeviceConnected(uint8_t deviceAddr) {
+    MutexGuard lock(i2cMutex, "isDeviceConnected");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
     
     i2cBus->beginTransmission(deviceAddr);
@@ -32,6 +37,8 @@ bool I2CInterface::isDeviceConnected(uint8_t deviceAddr) {
 }
 
 void I2CInterface::scanI2CBus() {
+    MutexGuard lock(i2cMutex, "scanI2CBus");
+    if (!lock.locked) return;
     if (!checkInitialized()) return;
     
     DBG.println("\nScanning I2C bus...");
@@ -49,6 +56,8 @@ void I2CInterface::scanI2CBus() {
 }
 
 bool I2CInterface::readRegisterByte(uint8_t deviceAddr, uint8_t reg, uint8_t *value) {
+    MutexGuard lock(i2cMutex, "readRegisterByte");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -63,6 +72,8 @@ bool I2CInterface::readRegisterByte(uint8_t deviceAddr, uint8_t reg, uint8_t *va
 }
 
 bool I2CInterface::writeRegisterByte(uint8_t deviceAddr, uint8_t reg, uint8_t value) {
+    MutexGuard lock(i2cMutex, "writeRegisterByte");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -72,6 +83,8 @@ bool I2CInterface::writeRegisterByte(uint8_t deviceAddr, uint8_t reg, uint8_t va
 }
 
 bool I2CInterface::readRegisterWord(uint8_t deviceAddr, uint8_t reg, uint16_t *value) {
+    MutexGuard lock(i2cMutex, "readRegisterWord");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -88,11 +101,13 @@ bool I2CInterface::readRegisterWord(uint8_t deviceAddr, uint8_t reg, uint16_t *v
 }
 
 bool I2CInterface::writeRegisterWord(uint8_t deviceAddr, uint8_t reg, uint16_t value) {
+    MutexGuard lock(i2cMutex, "writeRegisterWord");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
     i2cBus->write(reg);
-    i2cBus->write(value & 0xFF);        // LSB
+    i2cBus->write(value & 0xFF);        // LSB（BQ24780S SMBus 低字节在前）
     i2cBus->write((value >> 8) & 0xFF);  // MSB
     return i2cBus->endTransmission() == 0;
 }
@@ -109,6 +124,8 @@ uint8_t I2CInterface::CRC8(const uint8_t *ptr, uint8_t len) {
 }
 
 bool I2CInterface::readRegisterByteCRC(uint8_t deviceAddr, uint8_t reg, uint8_t *value) {
+    MutexGuard lock(i2cMutex, "readRegisterByteCRC");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -131,6 +148,8 @@ bool I2CInterface::readRegisterByteCRC(uint8_t deviceAddr, uint8_t reg, uint8_t 
     return true;
 }
 bool I2CInterface::readRegisterWordCRC(uint8_t deviceAddr, uint8_t reg, uint16_t *value) {
+    MutexGuard lock(i2cMutex, "readRegisterWordCRC");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -163,6 +182,8 @@ bool I2CInterface::readRegisterWordCRC(uint8_t deviceAddr, uint8_t reg, uint16_t
 }
 
 bool I2CInterface::readRegistersWordCRC(uint8_t deviceAddr, uint8_t startReg, uint16_t *values, uint8_t count) {
+    MutexGuard lock(i2cMutex, "readRegistersWordCRC");
+    if (!lock.locked) return false;
     if (!checkInitialized() || values == nullptr || count == 0) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -174,7 +195,6 @@ bool I2CInterface::readRegistersWordCRC(uint8_t deviceAddr, uint8_t startReg, ui
     if (i2cBus->available() != totalBytes) return false;
 
     uint8_t readAddr = (deviceAddr << 1) | 0x01;
-    uint8_t prevCrc = 0;
 
     for (uint8_t i = 0; i < count; i++) {
         uint8_t dataH = i2cBus->read();
@@ -182,13 +202,16 @@ bool I2CInterface::readRegistersWordCRC(uint8_t deviceAddr, uint8_t startReg, ui
         uint8_t dataL = i2cBus->read();
         uint8_t crcL = i2cBus->read();
 
-        // CRC 校验 — 与 readRegisterWordCRC 保持一致
-        // 高字节: 首字节用 readAddr，后续字节用上一个 CRC
-        uint8_t bufH[2] = { (i == 0) ? readAddr : prevCrc, dataH };
-        if (CRC8(bufH, 2) != crcH) return false;
-        prevCrc = crcH;
+        // BQ76920 块读 CRC 规则（数据手册 8.3.1.4）：
+        // 仅块内首个数据字节的 CRC 覆盖 {slave address, data}，
+        // 其余数据字节的 CRC 仅覆盖数据本身（初值 0）
+        if (i == 0) {
+            uint8_t bufH[2] = { readAddr, dataH };
+            if (CRC8(bufH, 2) != crcH) return false;
+        } else {
+            if (CRC8(&dataH, 1) != crcH) return false;
+        }
 
-        // 低字节: 仅对 dataL 计算 CRC (与 readRegisterWordCRC 一致)
         uint8_t bufL[1] = { dataL };
         if (CRC8(bufL, 1) != crcL) return false;
 
@@ -199,6 +222,8 @@ bool I2CInterface::readRegistersWordCRC(uint8_t deviceAddr, uint8_t startReg, ui
 
 
 bool I2CInterface::writeRegisterByteCRC(uint8_t deviceAddr, uint8_t reg, uint8_t value) {
+    MutexGuard lock(i2cMutex, "writeRegisterByteCRC");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     uint8_t buf[3] = { (uint8_t)(deviceAddr << 1), reg, value };
@@ -212,6 +237,8 @@ bool I2CInterface::writeRegisterByteCRC(uint8_t deviceAddr, uint8_t reg, uint8_t
 }
 
 bool I2CInterface::writeCommand(uint8_t deviceAddr, const uint8_t* data, uint8_t len) {
+    MutexGuard lock(i2cMutex, "writeCommand");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->beginTransmission(deviceAddr);
@@ -220,6 +247,8 @@ bool I2CInterface::writeCommand(uint8_t deviceAddr, const uint8_t* data, uint8_t
 }
 
 bool I2CInterface::readRaw(uint8_t deviceAddr, uint8_t* data, uint8_t len) {
+    MutexGuard lock(i2cMutex, "readRaw");
+    if (!lock.locked) return false;
     if (!checkInitialized()) return false;
 
     i2cBus->requestFrom(deviceAddr, len);

@@ -245,14 +245,16 @@ bool BQ76920::isConnected() {
         return false;
     }
     
-    // 检查缓存是否有效（1 秒内）
+    // 自适应缓存：正常时 5s 探测一次（正常数据流的成功读取会不断刷新缓存，
+    // 探测只是兜底）；探测失败时 1s 重试以快速发现恢复
     unsigned long current_time = millis();
-    if (current_time - last_connection_check_time_ < 1000UL) {
+    unsigned long ttl = last_connection_status_ ? 5000UL : 1000UL;
+    if (current_time - last_connection_check_time_ < ttl) {
         // 缓存有效期内直接返回上次结果
         return last_connection_status_;
     }
     
-    // 超过 1 秒，执行实际的 I2C 检测
+    // 超过缓存有效期，执行实际的 I2C 检测
     last_connection_status_ = i2c->isDeviceConnected(BQ76920_ADDRESS);
     last_connection_check_time_ = current_time;
     
@@ -384,11 +386,16 @@ bool BQ76920::getCellVoltages_mV(uint16_t* voltages, uint8_t count) {
     // 一次 burst read 读取 VC1~VC5 共 5 个寄存器 (0x0C~0x15)
     uint16_t raw_regs[5];
     if (!i2c->readRegistersWordCRC(BQ76920_ADDRESS, VOLTAGE_BASE_ADDR, raw_regs, 5)) {
-        // burst read 失败，回退到逐个读取
+        // burst read 失败，回退到逐个读取。
+        // 任一芯读值 0mV（物理上不可能，读失败特征）→ 整批判失败，
+        // 由调用方回退总电压，避免单次 I2C 误读触发假"放空锚定"
+        bool any_failed = false;
         for (uint8_t i = 0; i < count; i++) {
-            voltages[i] = getCellVoltage_mV(i);
+            uint16_t v = getCellVoltage_mV(i);
+            if (v == 0) any_failed = true;
+            voltages[i] = v;
         }
-        return true;
+        return !any_failed;
     }
 
     // 逻辑索引到硬件通道映射 + gain/offset 转换
@@ -508,7 +515,12 @@ int16_t BQ76920::getCurrent_mA() {
     // 公式: I = (CC_Reading * 8.44 uV) / Rsense_mOhm
     // CURRENT_SCALE_FACTOR 通常应为 (8.44 / Rsense)
     float current_ma = (float)corrected_raw * CURRENT_SCALE_FACTOR;
-    
+
+    // 满量程 ±55.3A 超出 int16 范围，先钳位再转换，
+    // 避免 32.8~55.3A 区间强转回绕导致电流方向变号
+    if (current_ma > 32767.0f) return 32767;
+    if (current_ma < -32767.0f) return -32767;
+
     return (int16_t)current_ma;
 }
 
@@ -530,6 +542,12 @@ float BQ76920::getTempCelsius() {
 
     // 防御性检查：确保表至少有 2 个点才能插值
     if (TEMP_TABLE_SIZE < 2) {
+        return INVALID_TEMPERATURE;
+    }
+
+    // ADC 饱和（NTC 开路/短路）→ 无效温度，不得钳成表端点合法值
+    // （否则开路会被读成 -10°C，导致过温保护失效/低温禁充误触发）
+    if (adc_value == 0x3FFF || adc_value == 0x0000) {
         return INVALID_TEMPERATURE;
     }
 

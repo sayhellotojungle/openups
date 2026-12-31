@@ -6,6 +6,8 @@
 #include "data_structures.h"
 
 #define MQTT_RECONNECT_COOLDOWN_MS  3000UL   // forceDisconnect 后等待 TCP 资源释放
+#define MQTT_RECONNECT_BASE_MS      5000UL   // 重连基础间隔
+#define MQTT_RECONNECT_MAX_MS       60000UL  // 重连退避上限（指数退避）
 
 // 前向声明 - 避免包含 AsyncMQTT_ESP32.h 导致链接错误
 // AsyncMqttClient 的具体实现在 mqtt_service.cpp 中
@@ -114,6 +116,7 @@ private:
     unsigned long m_last_state_publish;
     unsigned long m_last_heartbeat;
     unsigned long m_last_reconnect_attempt;
+    unsigned long m_reconnect_backoff_ms;   // 当前重连退避间隔（指数递增）
     unsigned long m_connected_since;
     unsigned long m_last_puback;
     uint8_t m_consecutive_failures;

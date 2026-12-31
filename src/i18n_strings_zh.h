@@ -208,6 +208,18 @@ static const char s_zh_166[] PROGMEM = "短路";
 static const char s_zh_167[] PROGMEM = "充电超时";
 static const char s_zh_168[] PROGMEM = "I2C通信错误";
 
+// 配置：/save API 响应
+static const char s_zh_169[] PROGMEM = "配置已保存";
+static const char s_zh_170[] PROGMEM = "电池类型已切换，电池数据已重置";
+static const char s_zh_171[] PROGMEM = "配置已保存并生效";
+
+// Webhook：测试（异步）
+static const char s_zh_172[] PROGMEM = "测试消息已入队，等待发送结果";
+static const char s_zh_173[] PROGMEM = "测试队列已满，请稍后重试";
+
+// Webhook：配置验证（追加）
+static const char s_zh_174[] PROGMEM = "端点 %u URL 缺少 http(s):// 前缀";
+
 // 指针数组（按 StrId 顺序）
 const char* const I18n::strings_zh_[] = {
     s_zh_0,  s_zh_1,  s_zh_2,  s_zh_3,  s_zh_4,  s_zh_5,  s_zh_6,  s_zh_7,
@@ -232,6 +244,8 @@ const char* const I18n::strings_zh_[] = {
     s_zh_150, s_zh_151, s_zh_152, s_zh_153, s_zh_154, s_zh_155, s_zh_156, s_zh_157,
     s_zh_158, s_zh_159, s_zh_160, s_zh_161, s_zh_162, s_zh_163, s_zh_164, s_zh_165,
     s_zh_166, s_zh_167, s_zh_168,
+    s_zh_169, s_zh_170, s_zh_171,
+    s_zh_172, s_zh_173, s_zh_174,
 };
 
 #endif

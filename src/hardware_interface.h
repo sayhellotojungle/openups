@@ -167,6 +167,7 @@ private:
     
     volatile bool flag_acok_changed_;
     volatile bool flag_prochot_alert_;
+    volatile bool prochot_low_latched_;   // PROCHOT# 边沿时刻 LOW 锁存（防短脉冲丢失）
     volatile bool flag_tbstat_changed_;
     volatile bool flag_bms_alert_;
     volatile bool flag_button_pressed_;

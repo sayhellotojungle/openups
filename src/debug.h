@@ -9,7 +9,7 @@
 // 设为 0 禁用调试输出 (生产模式，降低功耗)
 // =============================================================================
 #ifndef DEBUG_MODE
-#define DEBUG_MODE  0
+#define DEBUG_MODE  1
 #endif
 
 // =============================================================================
@@ -39,6 +39,9 @@ enum class LogOutputMode : uint8_t {
 #define LOG_MAX_RETENTION   7          // 最大保留天数
 #define LOG_MAX_FILE_SIZE   (256*1024)  // 单个日志文件最大256KB
 #define LOG_MAX_LINE_LEN    256         // 单条日志最大字节数
+#define LOG_TOTAL_BUDGET    (1024*1024) // /log 目录总预算：超限从最旧删起。
+                                        // 反复重启场景（时间未同步、boot-*.log 无日期可判）
+                                        // 只靠按天清理会撑爆 SPIFFS，必须按总量兜底。
 
 // =============================================================================
 // DebugLogger 类
@@ -70,6 +73,13 @@ public:
     // 手动flush和清理
     void flushBuffer();
     void cleanupOldLogs();
+    // 总量预算：/log 总大小超 LOG_TOTAL_BUDGET 时按修改时间从最旧删除（不依赖 NTP）
+    void trimToBudget();
+    // 手动删除/清空：web 任务只置位，实际 SPIFFS 删除由 service() 在 loopTask
+    // 分片执行（每轮一个文件）。批量同步删除曾致 loop 阻塞 >5s 触发 TASK_WDT。
+    bool requestClearAll();
+    bool requestDelete(const char* name);
+    void service();
 
     // 原有Serial兼容方法（DBG.begin(115200) 调用此方法）
     void begin(unsigned long baud = 115200, uint32_t config = 0x800001c) {
@@ -104,6 +114,13 @@ private:
     size_t m_bufferCount;
     size_t m_linePos;                       // 当前行写入位置
     char m_lineBuf[LOG_MAX_LINE_LEN];       // 当前行缓冲
+
+    // 删除请求（web 任务置位/入队，loopTask service() 每轮删一个文件）
+    volatile uint8_t m_clearState;          // 0=空闲 非0=有删除工作待处理
+    volatile bool m_clearAllWanted;         // 清空请求：service 下次做目录快照
+    size_t m_clearCount;                     // 队列内待删路径数
+    size_t m_clearIdx;                       // 已删游标
+    char m_clearPaths[32][40];               // 待删路径队列（绝对路径 /log/...）
 
     // 定时控制
     unsigned long m_lastFlushTime;

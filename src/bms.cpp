@@ -15,27 +15,31 @@ BMS* BMS::instancePtr = nullptr;
 BMS::BMS(I2CInterface& i2c_interface, const BMS_Config_t& config)
     : bq76920_(i2c_interface), config_(config), initialized_(false), available_(true),
       discharge_enabled_(false), charge_enabled_(false), i2c_failure_count_(0), i2c_power_enabled_(false),
-      last_fast_update_(0), last_medium_update_(0), last_slow_update_(0), last_cc_update_(0),
-      last_periodic_update_(0), last_day_update_(0), current_remaining_capacity(0.0f),
+      ov_fault_latched_(false), uv_fault_latched_(false), last_init_retry_(0),
+      last_fast_update_(0), last_medium_update_(0), last_slow_update_(0),
+      last_periodic_update_(0), last_day_update_(0), last_cc_update_(0),
+      current_remaining_capacity(-1.0),
       accumulated_charge_mAh(0.0f), accumulated_discharge_mAh(0.0f),
       cc_ready_pending_(false), soc_initialized_(false), last_stable_soc_(50.0f),
       last_soc_update_timestamp_(0),
       soc_stable_start_time_(0), soc_waiting_for_stable_(false),
       hardware_fault_wait_(BMS_FAULT_NONE),
+      is_quiescent_(false), quiescent_start_time_(0),
+      temporary_soh_active_(false),
       full_charge_calibrated_(false),
       empty_discharge_calibrated_(false),
       last_full_charge_time_(0),
       last_empty_discharge_time_(0),
       cc_accumulated_raw_mAh_(0.0f),
-      charge_soh_tracking_(false), charge_soc_start_(0.0f), charge_cc_raw_start_(0.0f),
       partial_cycles_(0.0f),
       config_update_pending_(false),
-      is_quiescent_(false), quiescent_start_time_(0),
-      temporary_soh_active_(false),
       pending_fet_action_(FET_ACTION_NONE) {
     
     memset(&stats_, 0, sizeof(BMS_Statistics_t));
-    
+    // soh_learning_ctx_ 未列入初始化列表：初始化降级路径（芯片离线）下
+    // update() 会运行，SOH 学习读到未初始化值会误判学习状态
+    memset(&soh_learning_ctx_, 0, sizeof(SOH_Learning_Context_t));
+
     preferences_.begin(BMS_PREFS_NAMESPACE, false);
     DBG.println(F("BMS: Constructor done"));
 }
@@ -91,8 +95,14 @@ bool BMS::begin() {
     
     BQ76920_InitConfig chip_config = generateChipConfig(config_);
     if (!bq76920_.initializeChip(chip_config)) {
-        DBG.println(F("BMS: Chip config failed"));
+        DBG.println(F("BMS: Chip config failed, will retry via update()"));
         available_ = false;
+        // 与"未连接"分支一致：放行 update() 让通信丢失检测接管，
+        // 并由定期重试逻辑再次尝试初始化（此前 initialized_ 保持 false
+        // 会导致 update() 永远早退，芯片永久离线且无任何重试/上报）
+        initialized_ = true;
+        last_init_retry_ = millis();
+        current_remaining_capacity = -1.0f;  // 未走 OCV 初始化路径，标记待初始化
         return true;
     }
 
@@ -122,7 +132,7 @@ bool BMS::begin() {
     
     // 恢复之前保存的剩余容量，而不是重置为-1
     float q_max = getAvailableCapacity();
-    if (current_remaining_capacity > 0 && current_remaining_capacity <= q_max) {
+    if (current_remaining_capacity >= 0 && current_remaining_capacity <= q_max) {
         DBG.printf_P(PSTR("BMS: Restored capacity: %.1f mAh (%.1f%%)\n"),
             current_remaining_capacity, (current_remaining_capacity / q_max) * 100.0f);
     } else {
@@ -131,10 +141,6 @@ bool BMS::begin() {
     }
     
     soc_initialized_ = false;
-    
-    // SOH学习上下文已在loadFromStorage()中恢复，此处不覆盖
-    // updateSOHLearning()内部的current_ok和delta_soc检查会自然处理过期状态
-    
     full_charge_calibrated_ = false;
     empty_discharge_calibrated_ = false;
     
@@ -172,6 +178,38 @@ void BMS::update(System_Global_State& globalState) {
     // 处理待更新的配置（优先执行，确保后续操作使用新配置）
     if (config_update_pending_) {
         applyPendingConfig();
+    }
+
+    // 芯片初始化降级后的定期重试（30s 间隔）：
+    // 覆盖开机时 initializeChip 瞬时失败、芯片上电时序晚于 ESP32 等场景
+    if (!available_ && (current_time - last_init_retry_ >= 30000)) {
+        last_init_retry_ = current_time;
+        i2cPowerOn();
+        if (bq76920_.isConnected()) {
+            BQ76920_InitConfig chip_config = generateChipConfig(config_);
+            if (bq76920_.initializeChip(chip_config)) {
+                available_ = true;
+                i2c_failure_count_ = 0;
+                bq76920_.setMOS(1, 1);
+                discharge_enabled_ = charge_enabled_ = true;
+                // begin() 降级分支在 loadFromStorage 前就返回了，重试成功后在此补做
+                // 存储恢复（含化学一致性校验），否则 stats_.soh 保持构造零值
+                // （界面显示 SOH 0%）且已学习数据丢失
+                loadFromStorage();
+                uint8_t stored_chem = preferences_.getUChar(PREFS_KEY_DATA_CHEM, (uint8_t)CHEM_NCM);
+                if (stored_chem != (uint8_t)chemistry()) {
+                    resetBatteryData();
+                    memset(ir_result_mΩ_, 0, sizeof(ir_result_mΩ_));
+                    ir_sample_count_ = 0;
+                    saveIRData();
+                    preferences_.putUChar(PREFS_KEY_DATA_CHEM, (uint8_t)chemistry());
+                }
+                if (stats_.soh <= 0 || stats_.soh > 100) {
+                    stats_.soh = 100.0f;
+                }
+                DBG.println(F("BMS: chip re-initialization successful"));
+            }
+        }
     }
 
     if (hardware_fault_wait_ != BMS_FAULT_NONE) {
@@ -239,6 +277,14 @@ void BMS::update(System_Global_State& globalState) {
         last_fast_update_ = current_time;
     }
 
+    const bool sample_valid = available_ && bmsState.is_connected && !i2c_failure_count_ &&
+        bmsState.cell_voltage_min >= limits().valid_cell_min_mV &&
+        bmsState.cell_voltage_max <= limits().valid_cell_max_mV;
+    if (do_fast && !sample_valid) {
+        invalidateLearning();
+        if (bmsState.balancing_active) stopBalancing(bmsState);
+    }
+
     // Medium: 故障状态读取
     if (do_medium) {
         if (i2c_failure_count_ < 10) {
@@ -251,7 +297,7 @@ void BMS::update(System_Global_State& globalState) {
         if (i2c_failure_count_ < 10) {
             i2cPowerOn();
             bq76920_.readAllRegisters(bmsState.bq76920_registers);
-            evaluateAndExecuteBalancing(bmsState);
+            if (sample_valid) evaluateAndExecuteBalancing(bmsState);
         }
     }
 
@@ -267,9 +313,13 @@ void BMS::update(System_Global_State& globalState) {
 
     // Medium: SOC计算、SOH跟踪、满充/放空校准检测
     if (do_medium) {
-        if (i2c_failure_count_ < 10) {
+        if (sample_valid) {
+            if (!ccFresh()) {
+                soh_learning_ctx_ = {};
+                resetAnchorTracking(false);
+            }
             updateSOC(bmsState);
-            detectChargeSOHLearning(bmsState);
+            bmsState.capacity_remaining = current_remaining_capacity;
             detectFullChargeCalibration(bmsState);
             detectEmptyDischargeCalibration(bmsState);
         }
@@ -278,10 +328,10 @@ void BMS::update(System_Global_State& globalState) {
 
     // Slow: SOH学习、状态解码、原始采样
     if (do_slow) {
-        updateSOHLearning(bmsState);
+        if (sample_valid && ccFresh()) updateSOHLearning(bmsState);
         bmsState.soh = stats_.soh;
         bmsState.cycle_count = stats_.total_cycles;
-        collectRawSample(bmsState);
+        if (sample_valid) collectRawSample(bmsState);
         flushBurstBuffer();
 
         // 误差预算超限：发布校准建议（限频24h）。
@@ -320,34 +370,57 @@ void BMS::update(System_Global_State& globalState) {
     
 }
 
-bool BMS::disableDischarge() {
-    if (!initialized_ || !available_) return false;
-    pending_fet_action_ = FET_ACTION_DISABLE_DISCHARGE;
+bool BMS::queueFETAction(PendingFETAction action) {
+    // 仅紧急关机在芯片暂不可用时仍入队尝试；Ship Mode/普通操作要求 available_
+    if (!initialized_ || (!available_ && action != FET_ACTION_EMERGENCY_SHUTDOWN)) {
+        return false;
+    }
+
+    PendingFETAction cur = pending_fet_action_;
+
+    auto is_hard_safety = [](PendingFETAction a) {
+        return a == FET_ACTION_EMERGENCY_SHUTDOWN || a == FET_ACTION_ENTER_SHIP_MODE;
+    };
+
+    // 锁存规则（执行前）：
+    // - 硬安全（紧急关机/Ship）只能被硬安全覆盖
+    // - DISABLE_BOTH 只能被硬安全或自身覆盖
+    // - 其余 last-write-wins；被锁存挡住时返回 false，避免调用方误判已生效
+    if (is_hard_safety(cur) && !is_hard_safety(action)) {
+        return false;
+    }
+    if (cur == FET_ACTION_DISABLE_BOTH && !is_hard_safety(action) &&
+        action != FET_ACTION_DISABLE_BOTH) {
+        return false;
+    }
+
+    pending_fet_action_ = action;
     return true;
+}
+
+bool BMS::disableDischarge() {
+    return queueFETAction(FET_ACTION_DISABLE_DISCHARGE);
 }
 
 bool BMS::enableDischarge() {
-    if (!initialized_ || !available_) return false;
-    pending_fet_action_ = FET_ACTION_ENABLE_DISCHARGE;
-    return true;
+    return queueFETAction(FET_ACTION_ENABLE_DISCHARGE);
 }
 
 bool BMS::disableCharge() {
-    if (!initialized_ || !available_) return false;
-    pending_fet_action_ = FET_ACTION_DISABLE_CHARGE;
-    return true;
+    return queueFETAction(FET_ACTION_DISABLE_CHARGE);
 }
 
 bool BMS::enableCharge() {
-    if (!initialized_ || !available_) return false;
-    pending_fet_action_ = FET_ACTION_ENABLE_CHARGE;
-    return true;
+    return queueFETAction(FET_ACTION_ENABLE_CHARGE);
+}
+
+bool BMS::disableBothFETs() {
+    return queueFETAction(FET_ACTION_DISABLE_BOTH);
 }
 
 bool BMS::enterShipMode() {
     if (!initialized_ || !available_) return false;
-    pending_fet_action_ = FET_ACTION_ENTER_SHIP_MODE;
-    return true;
+    return queueFETAction(FET_ACTION_ENTER_SHIP_MODE);
 }
 
 void BMS::processAlertStatus(uint8_t fault_reg) {
@@ -378,16 +451,15 @@ void BMS::handleBmsAlertInterrupt(uint8_t call_tag) {
 }
 
 void BMS::handleCommunicationLoss(BMS_State& bmsState) {
-    i2c_failure_count_++;
+    if (i2c_failure_count_ < 255) ++i2c_failure_count_;
     if (i2c_failure_count_ >= 5) {
         bmsState.fault_type = BMS_FAULT_CHIP_ERROR;
         bmsState.bms_mode = BMS_MODE_FAULT;
         stats_.last_fault = BMS_FAULT_CHIP_ERROR;
         stats_.last_fault_time = getTimestamp();
-        bmsState.voltage = 0;
-        bmsState.current = 0;
-        bmsState.temperature = -99.0f;
-        memset(bmsState.cell_voltages, 0, sizeof(bmsState.cell_voltages));
+        // 冻结上次有效读数，不要清零：0mV/0°C 会被 LFP 空锚、
+        // SOC/均衡/充电决策当成真实读数，导致错误锚定
+        // is_connected=false 已告知消费者数据陈旧
         bmsState.is_connected = false;
     }
 }
@@ -604,8 +676,7 @@ bool BMS::clearFault() {
 
 bool BMS::emergencyShutdown() {
     if (!initialized_) return false;
-    pending_fet_action_ = FET_ACTION_EMERGENCY_SHUTDOWN;
-    return true;
+    return queueFETAction(FET_ACTION_EMERGENCY_SHUTDOWN);
 }
 
 void BMS::processPendingFETAction() {
@@ -635,6 +706,11 @@ void BMS::processPendingFETAction() {
             bq76920_.setMOS(1, discharge_enabled_ ? 1 : 0);
             charge_enabled_ = true;
             DBG.println(F("BMS: CFET enabled"));
+            break;
+        case FET_ACTION_DISABLE_BOTH:
+            bq76920_.setMOS(0, 0);
+            charge_enabled_ = discharge_enabled_ = false;
+            DBG.println(F("BMS: Both FETs disabled"));
             break;
         case FET_ACTION_ENTER_SHIP_MODE:
             if (bq76920_.enterShipMode()) {
@@ -847,6 +923,7 @@ void BMS::cleanupOldRawFiles() {
 
 void BMS::loadSelfConsumption() {
     self_consumption_mA_ = preferences_.getFloat(PREFS_KEY_SELF_CONSUMP, 0.83f);  // 默认20mAh/天
+    if (!(self_consumption_mA_ >= 0 && self_consumption_mA_ <= 20)) self_consumption_mA_ = 0.83f;
     sc_segment_count_ = preferences_.getUInt(PREFS_KEY_SC_SEG_COUNT, 0);
     sc_total_segments_ = preferences_.getUInt(PREFS_KEY_SC_TOTAL_SEG, 0);
     sc_last_update_ = preferences_.getUInt(PREFS_KEY_SC_LAST_UPD, 0);
@@ -949,7 +1026,7 @@ void BMS::updateSOC(BMS_State& bmsState) {
     unsigned long current_time = millis();
     unsigned long delta_ms = current_time - last_soc_update_timestamp_;
 
-    if (last_soc_update_timestamp_ > 0) {
+    if (last_soc_update_timestamp_ > 0 && soc_initialized_) {
         compensateSelfDischarge(delta_ms);
     }
     last_soc_update_timestamp_ = current_time;
@@ -960,7 +1037,7 @@ void BMS::updateSOC(BMS_State& bmsState) {
 
     // 计算临时SOH并应用
     updateTemporarySOH(bmsState);
-    if (stats_.soh > 0) {
+    if (stats_.soh > 0 && bmsState.temporary_soh > 0) {
         q_max = q_max * (bmsState.temporary_soh / stats_.soh);
     }
 
@@ -971,8 +1048,8 @@ void BMS::updateSOC(BMS_State& bmsState) {
         DBG.println(F("BMS: SOC init starting..."));
         
         // 优先使用已恢复的存储容量
-        if (current_remaining_capacity > 0 && current_remaining_capacity <= q_max) {
-            last_stable_soc_ = (current_remaining_capacity / q_max) * 100.0f;
+        if (current_remaining_capacity >= 0 && current_remaining_capacity <= getAvailableCapacity()) {
+            last_stable_soc_ = fminf(100.0f, (current_remaining_capacity / q_max) * 100.0f);
             soc_initialized_ = true;
             soc_waiting_for_stable_ = false;
             bmsState.soc = constrain(last_stable_soc_, 0.0f, 100.0f);
@@ -981,11 +1058,14 @@ void BMS::updateSOC(BMS_State& bmsState) {
         }
         
         // 电流过高时无法使用OCV，暂用50%
-        if (abs(bmsState.current) > stable_current_threshold) {
+        if (abs(bmsState.current) > stable_current_threshold ||
+            (fallbackWaitsForAnchor() && (abs(bmsState.current) > QUIESCENT_CURRENT_THRESHOLD ||
+             bmsState.cell_voltage_max - bmsState.cell_voltage_min >= 30 || bmsState.balancing_active))) {
             current_remaining_capacity = q_max * 0.5f;
             last_stable_soc_ = 50.0f;
             soc_initialized_ = true;
             soc_waiting_for_stable_ = true;
+            soc_error_est_pct_ = 50.0f;
             soc_stable_start_time_ = current_time;
             bmsState.soc = 50.0f;
             DBG.println(F("BMS: SOC init 50% (high current, waiting for stable)"));
@@ -993,8 +1073,10 @@ void BMS::updateSOC(BMS_State& bmsState) {
         }
         
         // 电流稳定，使用OCV初始化
+        // 闭区间：OCV 表端点可合法返回 0.0/100.0（满放/满充），
+        // 开区间会把满充/满放电池组一律误判为"OCV不可用"而初始化成 50%
         float soc_ocv = calculateSOC_Voltage(bmsState);
-        if (soc_ocv > 0 && soc_ocv < 100) {
+        if (soc_ocv >= 0.0f && soc_ocv <= 100.0f) {
             current_remaining_capacity = q_max * (soc_ocv / 100.0f);
             last_stable_soc_ = soc_ocv;
             soc_waiting_for_stable_ = false;
@@ -1004,6 +1086,7 @@ void BMS::updateSOC(BMS_State& bmsState) {
             current_remaining_capacity = q_max * 0.5f;
             last_stable_soc_ = 50.0f;
             soc_waiting_for_stable_ = fallbackWaitsForAnchor();  // LFP: 等锚点校准
+            soc_error_est_pct_ = 50.0f;
             if (soc_waiting_for_stable_) soc_stable_start_time_ = current_time;
             DBG.println(F("BMS: SOC init default 50% (OCV unavailable)"));
         }
@@ -1015,13 +1098,14 @@ void BMS::updateSOC(BMS_State& bmsState) {
     }
     
     // ========== 等待电流稳定后用OCV重新校准 ==========
-    if (soc_waiting_for_stable_) {
+    if (soc_waiting_for_stable_ && !fallbackWaitsForAnchor()) {
         if (abs(bmsState.current) <= stable_current_threshold) {
             if (current_time - soc_stable_start_time_ >= 60000) {
                 float soc_ocv = calculateSOC_Voltage(bmsState);
-                if (soc_ocv > 0 && soc_ocv < 100) {
+                if (soc_ocv >= 0.0f && soc_ocv <= 100.0f) {
                     current_remaining_capacity = q_max * (soc_ocv / 100.0f);
                     last_stable_soc_ = soc_ocv;
+                    soc_error_est_pct_ = 5.0f;
                     DBG.printf_P(PSTR("BMS: SOC recalibrated by OCV: %.1f%%\n"), soc_ocv);
                 }
                 soc_waiting_for_stable_ = false;
@@ -1045,64 +1129,52 @@ void BMS::updateSOC(BMS_State& bmsState) {
     }
 }
 
-void BMS::updateSOHLearning(BMS_State& bmsState) {
-    if (!restSohLearningEnabled()) return;   // LFP：静置ΔSOC法禁用（循环论证）
+void BMS::invalidateLearning() {
+    soh_learning_ctx_ = {};
+    rest_sampled_ = false;
+    is_quiescent_ = false;
+    quiescent_start_time_ = 0;
+    soc_stable_start_time_ = millis();
+    resetAnchorTracking(true);
+}
 
-    float stable_current_threshold = config_.nominal_capacity_mAh / 20.0f;
-    float q_nominal = (float)config_.nominal_capacity_mAh;
-    float current_soc = bmsState.soc;
-    
-    if (!soh_learning_ctx_.is_learning) {
-        // 等待开始条件：静置电流 + 合理SOC范围 + 距上次≥5分钟
-        if (abs(bmsState.current) <= stable_current_threshold && 
-            current_soc >= 10.0f && current_soc <= 85.0f &&
-            (millis() - soh_learning_ctx_.learning_start_time > 300000)) {
-            
-            soh_learning_ctx_.is_learning = true;
-            soh_learning_ctx_.soc_start = current_soc;
-            // 记录原始库仑计累积值，而不是SOH修正后的值
-            soh_learning_ctx_.ah_start = cc_accumulated_raw_mAh_;
-            soh_learning_ctx_.learning_start_time = millis();
-            DBG.printf_P(PSTR("BMS: SOH learning started at SOC=%.1f%%\n"), current_soc);
-        }
-    } else {
-        // 学习进行中
-        bool current_ok = (abs(bmsState.current) <= stable_current_threshold * 3);
-        
-        if (current_ok) {
-            float delta_soc = abs(current_soc - soh_learning_ctx_.soc_start);
-            
-            // SOC变化≥20%才计算（低门限下库仑计误差主导，无意义）
-            if (delta_soc >= 20.0f) {
-                float delta_ah_raw = abs(cc_accumulated_raw_mAh_ - soh_learning_ctx_.ah_start);
-
-                if (delta_soc > 0.1f && delta_ah_raw > 10.0f) {
-                    float q_actual = delta_ah_raw / (delta_soc / 100.0f);
-                    float soh_calc = (q_actual / q_nominal) * 100.0f;
-
-                    float soh_new = 0.95f * stats_.soh + 0.05f * soh_calc;
-                    soh_new = constrain(soh_new, 40.0f, 100.0f);
-                    
-                    DBG.printf_P(PSTR("BMS: SOH learned: dSOC=%.1f%% dAh_raw=%.1f "
-                        "Q_act=%.1f SOH_calc=%.1f%% -> SOH=%.1f%%\n"),
-                        delta_soc, delta_ah_raw, q_actual, soh_calc, soh_new);
-                    
-                    stats_.soh = soh_new;
-                    bmsState.soh = stats_.soh;
-                    saveToStorage();
-                }
-                
-                soh_learning_ctx_.is_learning = false;
-                soh_learning_ctx_.learning_start_time = millis();
-                cc_accumulated_raw_mAh_ = 0.0f;
+void BMS::recordSohPoint(BMS_State& s, float soc) {
+    auto& ctx = soh_learning_ctx_;
+    if (!(soc >= 0 && soc <= 100 && s.temperature >= 15 && s.temperature <= 35) ||
+        s.balancing_active || s.cell_voltage_max - s.cell_voltage_min >= 30) {
+        ctx = {};
+        return;
+    }
+    if (ctx.is_learning) {
+        const float delta = soc - ctx.soc_start;
+        const double net = cc_accumulated_raw_mAh_ - ctx.ah_start;
+        if (fabsf(delta) >= 30 && net * delta > 0) {
+            const float ratio = net * 100.0 / (delta * config_.nominal_capacity_mAh);
+            if (ratio >= 0.3f && ratio <= 1.2f) {
+                const float weight = fabsf(delta) * 0.002f;
+                const float old = stats_.soh;
+                stats_.soh = constrain(old + weight * (100.0f * ratio - old), 40.0f, 100.0f);
+                current_remaining_capacity *= stats_.soh / old;
+                s.capacity_remaining = current_remaining_capacity;
+                s.soh = stats_.soh;
+                updateTemporarySOH(s);
             }
-        } else {
-            soh_learning_ctx_.is_learning = false;
-            soh_learning_ctx_.learning_start_time = millis();
-            cc_accumulated_raw_mAh_ = 0.0f;
-            DBG.println(F("BMS: SOH learning cancelled (current changed)"));
+        } else if (fabsf(delta) < 30 && soc > 0 && soc < 100) {
+            return;
         }
     }
+    ctx = {true, soc, cc_accumulated_raw_mAh_};
+}
+
+void BMS::updateSOHLearning(BMS_State& s) {
+    if (!restSohLearningEnabled() || rest_sampled_ || !is_quiescent_ || !soc_initialized_ ||
+        millis() - quiescent_start_time_ < 1800000UL || s.balancing_active) return;
+    const float soc = calculateSOC_Voltage(s);
+    if (soc < 0) return;
+    rest_sampled_ = true;
+    const float old = stats_.soh;
+    recordSohPoint(s, soc);
+    if (old != stats_.soh) saveToStorage();
 }
 
 void BMS::detectFullChargeCalibration(BMS_State& bmsState) {
@@ -1110,13 +1182,17 @@ void BMS::detectFullChargeCalibration(BMS_State& bmsState) {
     unsigned long current_time = millis();
 
     if (isFullChargeAnchor(bmsState, cutoff_current) &&
-        (current_time - last_full_charge_time_ > 600000)) {
-
-        float q_max = getTemperatureCompensatedCapacity(bmsState.temperature);
-        if (q_max <= 0) q_max = (float)config_.nominal_capacity_mAh;
+        (!full_charge_calibrated_ || current_time - last_full_charge_time_ > 600000)) {
 
         // 化学相关的 SOH 结算（必须在重置 cc_accumulated_raw_mAh_ 之前）
-        onFullChargeAnchor(bmsState);
+        if (ccFresh()) {
+            onFullChargeAnchor(bmsState);
+            if (restSohLearningEnabled()) recordSohPoint(bmsState, 100.0f);
+        }
+        float q_max = getTemperatureCompensatedCapacity(bmsState.temperature);
+        bmsState.soh = stats_.soh;
+        updateTemporarySOH(bmsState);
+        soc_waiting_for_stable_ = false;
 
         float old_soc = bmsState.soc;
         current_remaining_capacity = q_max;
@@ -1127,7 +1203,7 @@ void BMS::detectFullChargeCalibration(BMS_State& bmsState) {
         last_full_charge_time_ = current_time;
 
         cc_accumulated_raw_mAh_ = 0.0f;
-        soh_learning_ctx_.is_learning = false;
+        soh_learning_ctx_.ah_start = 0;
         soc_error_est_pct_ = 1.0f;   // 满充锚点：误差预算清至最小
 
         saveToStorage();
@@ -1143,14 +1219,21 @@ void BMS::detectEmptyDischargeCalibration(BMS_State& bmsState) {
     unsigned long current_time = millis();
 
     if (isEmptyAnchor(bmsState, cutoff_current) &&
-        (current_time - last_empty_discharge_time_ > 600000)) {
-
-        float q_max = getTemperatureCompensatedCapacity(bmsState.temperature);
-        if (q_max <= 0) q_max = (float)config_.nominal_capacity_mAh;
+        (!empty_discharge_calibrated_ || current_time - last_empty_discharge_time_ > 600000 ||
+         (provisional_empty_ && emptyAnchorSoc(bmsState) == 0))) {
         float anchor_soc = emptyAnchorSoc(bmsState);   // NCM 恒 0；LFP 大电流路径 5%
 
         // 化学相关的 SOH 结算（在重置 cc raw 之前）
-        onEmptyDischargeAnchor(bmsState);
+        provisional_empty_ = anchor_soc > 0;
+        if (ccFresh()) {
+            onEmptyDischargeAnchor(bmsState);
+            if (restSohLearningEnabled()) recordSohPoint(bmsState, anchor_soc);
+        }
+        if (provisional_empty_) anchor_soc = fminf(anchor_soc, bmsState.soc);
+        float q_max = getTemperatureCompensatedCapacity(bmsState.temperature);
+        bmsState.soh = stats_.soh;
+        updateTemporarySOH(bmsState);
+        soc_waiting_for_stable_ = false;
 
         float old_soc = bmsState.soc;
         current_remaining_capacity = q_max * anchor_soc / 100.0f;
@@ -1161,9 +1244,9 @@ void BMS::detectEmptyDischargeCalibration(BMS_State& bmsState) {
         last_empty_discharge_time_ = current_time;
 
         cc_accumulated_raw_mAh_ = 0.0f;
-        soh_learning_ctx_.is_learning = false;
+        soh_learning_ctx_.ah_start = 0;
         // 底部锚点本身有残余不确定度（IR补偿路径锚5%），清到2%而非1%
-        soc_error_est_pct_ = 2.0f;
+        soc_error_est_pct_ = provisional_empty_ ? 5.0f : 2.0f;
 
         saveToStorage();
 
@@ -1175,7 +1258,7 @@ void BMS::detectEmptyDischargeCalibration(BMS_State& bmsState) {
 void BMS::updateQuiescentState(const BMS_State& bmsState) {
     unsigned long current_time = millis();
     
-    if (abs(bmsState.current) <= QUIESCENT_CURRENT_THRESHOLD) {
+    if (abs(bmsState.current) <= QUIESCENT_CURRENT_THRESHOLD && !bmsState.balancing_active) {
         // 电流在阈值内
         if (!is_quiescent_) {
             // 从活跃切换到静置，记录开始时间
@@ -1188,7 +1271,7 @@ void BMS::updateQuiescentState(const BMS_State& bmsState) {
             }
         }
     } else {
-        // 电流超出阈值，立即切换到活跃状态
+        rest_sampled_ = false;
         if (is_quiescent_) {
             is_quiescent_ = false;
             quiescent_start_time_ = 0;
@@ -1215,11 +1298,24 @@ void BMS::checkCriticalFaults(BMS_State& bmsState) {
         }
     }
     
+    // OV/UV 迟滞：触发用阈值，恢复用 recover 阈值（此前 recover 字段
+    // 只被存储/校验但从未参与判定，阈值处 1-2mV 波动会每拍翻转故障）
+    if (!ov_fault_latched_ && voltage_valid && max_v > config_.cell_ov_threshold) {
+        ov_fault_latched_ = true;
+    } else if (ov_fault_latched_ && voltage_valid && max_v < config_.cell_ov_recover) {
+        ov_fault_latched_ = false;
+    }
+    if (!uv_fault_latched_ && voltage_valid && min_v < config_.cell_uv_threshold) {
+        uv_fault_latched_ = true;
+    } else if (uv_fault_latched_ && voltage_valid && min_v > config_.cell_uv_recover) {
+        uv_fault_latched_ = false;
+    }
+
     if (bmsState.current < -(int32_t)config_.short_circuit_threshold) {
         current_fault = BMS_FAULT_SHORT_CIRCUIT;
-    } else if (voltage_valid && max_v > config_.cell_ov_threshold) {
+    } else if (ov_fault_latched_) {
         current_fault = BMS_FAULT_OVER_VOLTAGE;
-    } else if (voltage_valid && min_v < config_.cell_uv_threshold) {
+    } else if (uv_fault_latched_) {
         current_fault = BMS_FAULT_UNDER_VOLTAGE;
     } else if (bmsState.current > (int32_t)config_.max_charge_current || 
                bmsState.current < -(int32_t)config_.max_discharge_current) {
@@ -1229,11 +1325,32 @@ void BMS::checkCriticalFaults(BMS_State& bmsState) {
     }
     
     bmsState.fault_type = current_fault;
-    
+
     if (current_fault != BMS_FAULT_NONE) {
         bmsState.bms_mode = BMS_MODE_FAULT;
         stats_.last_fault = current_fault;
         stats_.last_fault_time = getTimestamp();
+        // 纵深防御：软件判定的危险故障直接入 FET 队列，
+        // 不依赖 EventBus → SystemManagement 这条旁路（订阅满/未就绪时仍能保护）
+        switch (current_fault) {
+            case BMS_FAULT_SHORT_CIRCUIT:
+                queueFETAction(FET_ACTION_EMERGENCY_SHUTDOWN);
+                break;
+            case BMS_FAULT_OVER_TEMP:
+            case BMS_FAULT_OVER_CURRENT:
+                // 用 DISABLE_BOTH 而非连调 disableCharge+disableDischarge：
+                // 单槽队列下后者只会留下最后一条（CFET 关不掉）
+                queueFETAction(FET_ACTION_DISABLE_BOTH);
+                break;
+            case BMS_FAULT_OVER_VOLTAGE:
+                queueFETAction(FET_ACTION_DISABLE_CHARGE);
+                break;
+            case BMS_FAULT_UNDER_VOLTAGE:
+                queueFETAction(FET_ACTION_DISABLE_DISCHARGE);
+                break;
+            default:
+                break;
+        }
         EventBus::getInstance().publishInt(EVT_BMS_FAULT_DETECTED, static_cast<int>(current_fault));
     } else {
         bmsState.bms_mode = BMS_MODE_NORMAL;
@@ -1388,7 +1505,7 @@ bool BMS::processCoulombCounterData() {
 
     // 每个LSB: 8.44μV, 积分时间250ms, 检流电阻5mΩ
     // 电荷量(mAh) = LSB * (8.44μV / 5mΩ) * (0.25s / 3600s/h) = LSB * 0.000117222
-    const float CC_LSB_TO_MAH = 0.000117222f;
+    constexpr float CC_LSB_TO_MAH = CURRENT_SCALE_FACTOR / 14400.0f;
     float delta_mah = ((float)raw_cc_value - cc_offset_lsb_) * CC_LSB_TO_MAH;
 
     // ---- 丢窗补偿 ----
@@ -1399,7 +1516,12 @@ bool BMS::processCoulombCounterData() {
     // 上限5s：更长的停顿说明经历了异常（如OTA前夕），不盲补
     if (last_cc_read_ms_ > 0) {
         unsigned long gap_ms = now_ms - last_cc_read_ms_;
-        if (gap_ms > 500 && gap_ms <= 5000) {
+        if (gap_ms > 5000) {
+            invalidateLearning();
+            soc_error_est_pct_ = fminf(50.0f, soc_error_est_pct_ +
+                fmaxf(config_.max_charge_current, config_.max_discharge_current) * gap_ms /
+                (36000.0f * getAvailableCapacity()));
+        } else if (gap_ms >= 500) {
             uint32_t lost_windows = (gap_ms / 250) - 1;
             float gap_mah = latest_current_mA_ * (lost_windows * 250.0f) / 3600000.0f;
             delta_mah += gap_mah;
@@ -1411,7 +1533,7 @@ bool BMS::processCoulombCounterData() {
     }
     last_cc_read_ms_ = now_ms;
 
-    current_remaining_capacity += delta_mah;
+    if (current_remaining_capacity >= 0) current_remaining_capacity = fmax(0.0, current_remaining_capacity + delta_mah);
     if (delta_mah > 0) {
         accumulated_charge_mAh += delta_mah;
     } else {
@@ -1424,7 +1546,7 @@ bool BMS::processCoulombCounterData() {
     // 限制范围
     float q_max = getAvailableCapacity();
     if (q_max <= 0) q_max = (float)config_.nominal_capacity_mAh;
-    current_remaining_capacity = constrain(current_remaining_capacity, 0.0f, q_max);
+    if (current_remaining_capacity > q_max) current_remaining_capacity = q_max;
 
     // ---- 误差预算累积 ----
     // 时间项：残余偏置上界（偏置未学习时按1LSB≈1.7mA计，已学习按0.2LSB残余）
@@ -1482,20 +1604,10 @@ bool BMS::saveToStorage() {
     // 保存剩余容量
     preferences_.putFloat(PREFS_KEY_REMAINING_CAP, current_remaining_capacity);
     
-    // 保存累积充放电电量和SOH学习上下文
     preferences_.putFloat(PREFS_KEY_ACC_CHARGE, accumulated_charge_mAh);
     preferences_.putFloat(PREFS_KEY_ACC_DISCHARGE, accumulated_discharge_mAh);
     preferences_.putFloat(PREFS_KEY_CC_RAW_MAH, cc_accumulated_raw_mAh_);
-    preferences_.putUInt(PREFS_KEY_SOH_LEARNING, soh_learning_ctx_.is_learning ? 1 : 0);
-    preferences_.putFloat(PREFS_KEY_SOH_SOC_START, soh_learning_ctx_.soc_start);
-    preferences_.putFloat(PREFS_KEY_SOH_AH_START, soh_learning_ctx_.ah_start);
-    preferences_.putUInt(PREFS_KEY_SOH_LRN_TIME, (uint32_t)(soh_learning_ctx_.learning_start_time / 1000));
-    
-    // 保存循环计数分数累积和充电SOH学习状态
     preferences_.putFloat(PREFS_KEY_PARTIAL_CYCLES, partial_cycles_);
-    preferences_.putUInt(PREFS_KEY_CHG_SOH_TRACK, charge_soh_tracking_ ? 1 : 0);
-    preferences_.putFloat(PREFS_KEY_CHG_SOH_SOC, charge_soc_start_);
-    preferences_.putFloat(PREFS_KEY_CHG_SOH_CC, charge_cc_raw_start_);
 
     // 保存库仑计零点偏置与误差预算
     preferences_.putFloat(PREFS_KEY_CC_OFFSET, cc_offset_lsb_);
@@ -1529,22 +1641,16 @@ bool BMS::resetBatteryData() {
     last_stable_soc_ = 0;
 
     // 重置SOH学习上下文
-    soh_learning_ctx_.is_learning = false;
-    soh_learning_ctx_.soc_start = 0;
-    soh_learning_ctx_.ah_start = 0;
-    soh_learning_ctx_.learning_start_time = 0;
+    invalidateLearning();
+    last_cc_read_ms_ = 0;
 
     // 重置循环计数
     partial_cycles_ = 0;
 
-    // 重置充电SOH跟踪
-    charge_soh_tracking_ = false;
-    charge_soc_start_ = 0;
-    charge_cc_raw_start_ = 0;
-
     // 重置校准锚点
     full_charge_calibrated_ = false;
     empty_discharge_calibrated_ = false;
+    provisional_empty_ = false;
 
     // 重置临时SOH迟滞状态
     temporary_soh_active_ = false;
@@ -1572,20 +1678,12 @@ bool BMS::loadFromStorage() {
     // 恢复剩余容量
     current_remaining_capacity = preferences_.getFloat(PREFS_KEY_REMAINING_CAP, -1.0f);
     
-    // 恢复累积充放电电量和SOH学习上下文
     accumulated_charge_mAh = preferences_.getFloat(PREFS_KEY_ACC_CHARGE, 0.0f);
     accumulated_discharge_mAh = preferences_.getFloat(PREFS_KEY_ACC_DISCHARGE, 0.0f);
     cc_accumulated_raw_mAh_ = preferences_.getFloat(PREFS_KEY_CC_RAW_MAH, 0.0f);
-    soh_learning_ctx_.is_learning = preferences_.getUInt(PREFS_KEY_SOH_LEARNING, 0) != 0;
-    soh_learning_ctx_.soc_start = preferences_.getFloat(PREFS_KEY_SOH_SOC_START, 0.0f);
-    soh_learning_ctx_.ah_start = preferences_.getFloat(PREFS_KEY_SOH_AH_START, 0.0f);
-    soh_learning_ctx_.learning_start_time = (unsigned long)preferences_.getUInt(PREFS_KEY_SOH_LRN_TIME, 0) * 1000UL;
-    
-    // 恢复循环计数分数累积和充电SOH学习状态
+    invalidateLearning();
     partial_cycles_ = preferences_.getFloat(PREFS_KEY_PARTIAL_CYCLES, 0.0f);
-    charge_soh_tracking_ = preferences_.getUInt(PREFS_KEY_CHG_SOH_TRACK, 0) != 0;
-    charge_soc_start_ = preferences_.getFloat(PREFS_KEY_CHG_SOH_SOC, 0.0f);
-    charge_cc_raw_start_ = preferences_.getFloat(PREFS_KEY_CHG_SOH_CC, 0.0f);
+    if (!(partial_cycles_ >= 0 && partial_cycles_ < 1)) partial_cycles_ = 0;
 
     // 恢复库仑计零点偏置与误差预算（重启期间未计数，起始误差加0.5%保守量）
     cc_offset_lsb_ = preferences_.getFloat(PREFS_KEY_CC_OFFSET, 0.0f);
@@ -1593,7 +1691,10 @@ bool BMS::loadFromStorage() {
     soc_error_est_pct_ = preferences_.getFloat(PREFS_KEY_SOC_ERR_EST, 5.0f) + 0.5f;
     soc_error_est_pct_ = constrain(soc_error_est_pct_, 0.0f, 50.0f);
     
-    if (stats_.soh < 0 || stats_.soh > 100) stats_.soh = 100.0f;
+    if (!(stats_.soh > 0 && stats_.soh <= 100)) stats_.soh = 100.0f;
+    if (!isfinite(cc_offset_lsb_)) cc_offset_lsb_ = 0;
+    if (!isfinite(cc_accumulated_raw_mAh_)) cc_accumulated_raw_mAh_ = 0;
+    if (!isfinite(soc_error_est_pct_)) soc_error_est_pct_ = 50;
 
     // 恢复自消耗计算结果
     loadSelfConsumption();

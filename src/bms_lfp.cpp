@@ -37,7 +37,8 @@ float BMS_LFP::ocvToSoc(uint16_t cell_mv) const {
 
 // 满充锚点：max>3450mV + 0<I<C/20 且该状态持续≥60秒
 bool BMS_LFP::isFullChargeAnchor(const BMS_State& s, float cutoff_mA) const {
-    bool taper = (s.cell_voltage_max > 3450 && s.current > 0 && s.current < cutoff_mA);
+    bool taper = s.cell_voltage_max > 3450 && s.cell_voltage_min >= 3400 &&
+                 s.current > 0 && s.current < cutoff_mA;
     if (!taper) {
         taper_start_ms_ = 0;
         return false;
@@ -52,24 +53,17 @@ bool BMS_LFP::isFullChargeAnchor(const BMS_State& s, float cutoff_mA) const {
 // 无内阻测量结果时的保守缺省值 (mΩ)
 static const float LFP_DEFAULT_IR_MOHM = 25.0f;
 
-float BMS_LFP::averageIR_mOhm() const {
-    const float* ir = getInternalResistance();
-    float sum = 0.0f;
-    uint8_t cnt = 0;
-    for (uint8_t i = 0; i < config_.cell_count && i < 5; i++) {
-        if (ir[i] > 0.5f && ir[i] < 500.0f) { sum += ir[i]; cnt++; }
-    }
-    return (cnt > 0) ? (sum / cnt) : LFP_DEFAULT_IR_MOHM;
-}
-
 // 放空锚点：LFP膝点后跳水极快，不要求小电流。
 // 小电流：min<2800 直接锚0%；大电流：IR补偿后仍<2750 才锚（锚5%，见emptyAnchorSoc）
 bool BMS_LFP::isEmptyAnchor(const BMS_State& s, float cutoff_mA) const {
     if (s.current >= 0 || s.cell_voltage_min >= 2800) return false;
     if (abs(s.current) < cutoff_mA) return true;
-    float comp_mv = (float)s.cell_voltage_min +
-                    fabsf((float)s.current) * averageIR_mOhm() / 1000.0f;
-    return comp_mv < 2750.0f;
+    const float* ir = getInternalResistance();
+    for (uint8_t i = 0; i < config_.cell_count && i < 5; ++i) {
+        const float r = (ir[i] > 0.5f && ir[i] < 500.0f) ? ir[i] : LFP_DEFAULT_IR_MOHM;
+        if (s.cell_voltages[i] + fabsf(s.current) * r / 1000.0f < 2750.0f) return true;
+    }
+    return false;
 }
 
 float BMS_LFP::emptyAnchorSoc(const BMS_State& s) const {
@@ -89,7 +83,7 @@ void BMS_LFP::fuseSoc(BMS_State& bmsState, float soc_coulomb, float q_max) {
         return;
     }
     if (isEmptyAnchor(bmsState, cutoff_current)) {
-        float anchor_soc = emptyAnchorSoc(bmsState);
+        float anchor_soc = fminf(emptyAnchorSoc(bmsState), soc_coulomb);
         current_remaining_capacity = q_max * anchor_soc / 100.0f;
         last_stable_soc_ = anchor_soc;
         DBG.printf_P(PSTR("BMS_LFP: SOC anchored to %.0f%% (empty)\n"), anchor_soc);
@@ -100,7 +94,7 @@ void BMS_LFP::fuseSoc(BMS_State& bmsState, float soc_coulomb, float q_max) {
     // 1. 静置已持续≥30分钟（LFP充放电迟滞20-30mV，静置不足的"OCV"不是OCV）
     // 2. ocvToSoc 可信（电压在两端陡峭区，平台区返回-1自动跳过）
     // 3. 压差<30mV（避免弱电芯拖偏）
-    bool quiescent_long = is_quiescent_ && quiescent_start_time_ > 0 &&
+    bool quiescent_long = is_quiescent_ && !bmsState.balancing_active && quiescent_start_time_ > 0 &&
                           (millis() - quiescent_start_time_ >= 30UL * 60UL * 1000UL);
     bool diff_ok = (bmsState.cell_voltage_max - bmsState.cell_voltage_min) < 30;
     float soc_voltage = (quiescent_long && diff_ok) ? calculateSOC_Voltage(bmsState) : -1.0f;
@@ -143,33 +137,24 @@ void BMS_LFP::fuseSoc(BMS_State& bmsState, float soc_coulomb, float q_max) {
 
 // ============================ 锚点间 SOH 学习 ============================
 // 只结算 满充→放空 / 放空→满充 区间：Q_act = 区间Ah积分 / ΔSOC。
-// cc_accumulated_raw_mAh_ 由基类在每次锚点事件后清零，且LFP禁用了其他清零路径
-// （restSohLearningEnabled=false、detectChargeSOHLearning空实现），
-// 因此锚点时刻 |cc_accumulated_raw_mAh_| 即上一锚点以来的Ah积分。
 
 void BMS_LFP::settleAnchorSoh(bool ending_at_full) {
     bool valid_pair = (ending_at_full  && last_anchor_ == ANCHOR_EMPTY) ||
                       (!ending_at_full && last_anchor_ == ANCHOR_FULL);
     if (!valid_pair) return;
 
-    float delta_ah = fabsf(cc_accumulated_raw_mAh_);
-    float delta_soc = 100.0f - last_empty_soc_;   // 满↔空区间的SOC跨度（95或100）
+    float q_actual = ending_at_full ? cc_accumulated_raw_mAh_ : -cc_accumulated_raw_mAh_;
     float q_nominal = (float)config_.nominal_capacity_mAh;
-    if (delta_soc < 50.0f || delta_ah < 10.0f) return;
-
-    float q_actual = delta_ah / (delta_soc / 100.0f);
     // 异常结果丢弃（长时间跨度自放电误差/漏计等）
-    if (q_actual < 0.3f * q_nominal || q_actual > 1.2f * q_nominal) {
+    if (!(q_actual >= 0.3f * q_nominal && q_actual <= 1.2f * q_nominal)) {
         DBG.printf_P(PSTR("BMS_LFP: anchor SOH discarded (Q_act=%.0f)\n"), q_actual);
         return;
     }
 
     float soh_calc = (q_actual / q_nominal) * 100.0f;
-    // 锚点间学习置信度高，EMA权重0.7/0.3（比NCM静置法的0.95/0.05激进）
     float soh_new = constrain(0.7f * stats_.soh + 0.3f * soh_calc, 40.0f, 100.0f);
-    DBG.printf_P(PSTR("BMS_LFP: anchor SOH learned: dAh=%.1f dSOC=%.0f%% "
-        "Q_act=%.1f SOH_calc=%.1f%% -> SOH=%.1f%%\n"),
-        delta_ah, delta_soc, q_actual, soh_calc, soh_new);
+    DBG.printf_P(PSTR("BMS_LFP: Q_act=%.1f SOH_calc=%.1f%% -> SOH=%.1f%%\n"),
+        q_actual, soh_calc, soh_new);
     stats_.soh = soh_new;
     // 持久化由基类锚点流程中的 saveToStorage() 完成
 }
@@ -179,13 +164,22 @@ void BMS_LFP::onFullChargeAnchor(BMS_State& s) {
     uint16_t diff = s.cell_voltage_max - s.cell_voltage_min;
     if (diff > 80) {
         DBG.printf_P(PSTR("BMS_LFP: TIP top imbalance %umV (>80mV), check cells/IR\n"), diff);
+        last_anchor_ = ANCHOR_NONE;
+        return;
+    }
+    if (s.balancing_active || s.temperature < 15 || s.temperature > 35) {
+        last_anchor_ = ANCHOR_NONE;
+        return;
     }
     settleAnchorSoh(true);
     last_anchor_ = ANCHOR_FULL;
 }
 
 void BMS_LFP::onEmptyDischargeAnchor(BMS_State& s) {
-    last_empty_soc_ = emptyAnchorSoc(s);  // 先更新，settleAnchorSoh 需要用到
+    if (s.temperature < 15 || s.temperature > 35 || emptyAnchorSoc(s) > 0) {
+        last_anchor_ = ANCHOR_NONE;
+        return;
+    }
     settleAnchorSoh(false);
     last_anchor_ = ANCHOR_EMPTY;
 }

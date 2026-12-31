@@ -47,6 +47,7 @@ class ConfigManager;
 class UPS_HID_Service;
 class MQTTService;
 class XiaomiSensorBridge;
+class XiaomiBeaconBridge;
 class SHTC3;
 
 class SystemManagement {
@@ -70,7 +71,8 @@ public:
         UPS_HID_Service* upsHid = nullptr,
         MQTTService* mqtt = nullptr,
         XiaomiSensorBridge* xiaomi = nullptr,
-        SHTC3* shtc = nullptr
+        SHTC3* shtc = nullptr,
+        XiaomiBeaconBridge* miotBeacon = nullptr
     );
 
     // Destructor
@@ -119,6 +121,7 @@ private:
     UPS_HID_Service* upsHidService;         // UPS HID服务
     MQTTService* mqttService;
     XiaomiSensorBridge* xiaomiBridge;       // 小米传感器桥接
+    XiaomiBeaconBridge* miotBeacon;         // 米家蓝牙广播 (MiBeacon 伪装领普温湿度计 KS2)
     SHTC3* shtc3;                          // SHTC3 温湿度传感器
     
     // =============================================================================
@@ -127,9 +130,10 @@ private:
     System_Global_State globalState;      // 全局状态黑板
     SystemState currentState;             // 当前 FSM 状态
     SystemState previousState;            // 上一状态
+    SystemState pendingState_;            // 防抖：候选目标状态（SYS_STATE_INIT = 无候选）
+    unsigned long pendingSince_;          // 防抖：候选状态首次观察时间
     bool systemInitialized;
     bool isShutdownRequested;             // 关机请求标志
-    uint8_t millisOverflowCount;         // millis() 溢出计数器
     
     // =============================================================================
     // 定时任务计时器
@@ -139,7 +143,6 @@ private:
     unsigned long lastStateChangeTime;
     
     unsigned long lastSlowDataUpdate;     // 慢速数据更新时间戳
-    unsigned long lastMillisValue;        // 上一次 millis() 值，用于检测溢出
     unsigned long lastPowerModeChangeTime; // 上次电源模式切换时间（用于防抖）
     
     // =============================================================================
@@ -174,7 +177,7 @@ private:
     bool delayedStartExecuted_;           // 标记延迟启动是否已执行
 
     // 自消耗分析
-    TaskHandle_t sc_analysis_task_handle_;
+    uint32_t nextAnalysisMs_ = 0;
     uint32_t last_sc_analysis_time_;
     
     // =============================================================================
@@ -321,7 +324,9 @@ private:
      * 带防抖逻辑，避免 AC 插拔瞬间模式抖动
      */
     void updatePowerMode();
-    
+
+    // 按 BMS 化学×串数派生充电电压硬上限并下发 PowerManagement
+    void syncChargeVoltageHardMax();
 
 
     // =============================================================================

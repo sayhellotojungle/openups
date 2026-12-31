@@ -26,8 +26,12 @@ protected:
     }
     // 静置ΔSOC法：ΔSOC由库仑计推出再校库仑计=循环论证，禁用
     bool restSohLearningEnabled() const override { return false; }
-    // 充电ΔSOC法同理禁用，SOH只在锚点间学习
-    void detectChargeSOHLearning(BMS_State& bmsState) override {}
+    void resetAnchorTracking(bool reset_timing) override {
+        last_anchor_ = ANCHOR_NONE;
+        if (!reset_timing) return;
+        taper_start_ms_ = 0;
+        bottom_snap_done_ = false;
+    }
     void onFullChargeAnchor(BMS_State& s) override;
     void onEmptyDischargeAnchor(BMS_State& s) override;
     // 平台区两芯SOC差20%压差也只有几mV，均衡只在充电末端上升区有意义
@@ -43,12 +47,10 @@ private:
     // 锚点间 SOH 学习状态
     enum { ANCHOR_NONE = 0, ANCHOR_FULL = 1, ANCHOR_EMPTY = 2 };
     uint8_t last_anchor_ = ANCHOR_NONE;
-    float last_empty_soc_ = 0.0f;   // 上次放空锚点锚定到的 SOC（0 或 5）
 
     // 底部OCV硬锚定：每个静置期最多一次（离开静置时复位）
     bool bottom_snap_done_ = false;
 
-    float averageIR_mOhm() const;
     void settleAnchorSoh(bool ending_at_full);
 };
 

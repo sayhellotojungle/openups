@@ -8,8 +8,32 @@
 #include "debug.h"
 #include "i18n.h"
 #include "battery_chemistry.h"
+#include <errno.h>
+#include <stdlib.h>
 
 #define MQTT_PUBACK_TIMEOUT_MS  90000UL   // 90秒无 PUBACK 判定为幽灵连接（每10s发一次QoS1，90s≈9次未确认）
+
+static const size_t MQTT_CMD_NAME_MAX = 32;
+static const size_t MQTT_PAYLOAD_MAX = 63;
+
+static bool parseUint8Strict(const char* text, uint8_t minValue, uint8_t maxValue, uint8_t& result) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    const char* p = text;
+    if (*p == '-') p++;
+    if (*p == '\0') return false;
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    errno = 0;
+    char* endptr = nullptr;
+    long value = strtol(text, &endptr, 10);
+    if (errno != 0 || endptr == text || *endptr != '\0') return false;
+    if (value < (long)minValue || value > (long)maxValue) return false;
+    result = (uint8_t)value;
+    return true;
+}
 
 // =============================================================================
 // 静态成员初始化
@@ -25,7 +49,7 @@ MQTTService::MQTTService()
     , m_use_tls(false), m_configured(false), m_connected(false)
     , m_discovery_published(false)
     , m_last_state_publish(0), m_last_heartbeat(0)
-    , m_last_reconnect_attempt(0), m_connected_since(0)
+    , m_last_reconnect_attempt(0), m_reconnect_backoff_ms(MQTT_RECONNECT_BASE_MS), m_connected_since(0)
     , m_last_puback(0), m_consecutive_failures(0)
     , m_force_disconnect_pending(false), m_force_disconnect_time(0)
     , m_state_doc(1536)
@@ -116,7 +140,9 @@ void MQTTService::loop(System_Global_State& state) {
             }
             m_force_disconnect_pending = false;
         }
-        if (now - m_last_reconnect_attempt >= 5000) {
+        // 指数退避：每次连接失败（onDisconnect）后间隔翻倍，成功（onConnect）后归位，
+        // 避免 Broker 长时间不可达时固定 5s 高频重连
+        if (now - m_last_reconnect_attempt >= m_reconnect_backoff_ms) {
             m_last_reconnect_attempt = now;
             if (checkWifiConnected()) {
                 connect();
@@ -234,6 +260,7 @@ void MQTTService::onMqttConnect(bool sessionPresent) {
         s_instance->m_connected_since = millis();
         s_instance->m_last_puback = millis();
         s_instance->m_consecutive_failures = 0;
+        s_instance->m_reconnect_backoff_ms = MQTT_RECONNECT_BASE_MS;  // 连接成功，退避归位
         s_instance->subscribeCommandTopics();
         s_instance->publishAvailability(true);
     }
@@ -244,10 +271,18 @@ void MQTTService::onMqttDisconnect(int reason) {
     if (s_instance) {
         s_instance->m_connected = false;
         s_instance->m_consecutive_failures = 0;
+        // 连接失败/掉线：退避间隔翻倍（上限 MQTT_RECONNECT_MAX_MS）
+        unsigned long nb = s_instance->m_reconnect_backoff_ms * 2;
+        s_instance->m_reconnect_backoff_ms = (nb > MQTT_RECONNECT_MAX_MS) ? MQTT_RECONNECT_MAX_MS : nb;
     }
 }
 
 void MQTTService::onMqttMessage(char* topic, char* payload, int properties, size_t len, size_t index, size_t total) {
+    (void)properties;
+    if (index != 0 || total != len) {
+        DBG.println(F("[MQTT] Chunked payload ignored"));
+        return;
+    }
     if (s_instance) {
         s_instance->handleCommand(topic, (const char*)payload, len);
     }
@@ -727,16 +762,32 @@ void MQTTService::setupDeviceConfigUrl(JsonObject device) {
 }
 
 void MQTTService::handleCommand(const char* topic, const char* payload, unsigned int length) {
-    char* cmd = strstr(topic, "/command/");
+    const char* cmd = strstr(topic, "/command/");
     if (!cmd) return;
     cmd += 9;
-    char* end = strstr(cmd, "/set");
-    if (!end) return;
-    *end = '\0';
-    char payload_str[64];
-    strncpy(payload_str, payload, length < 63 ? length : 63);
-    payload_str[length < 63 ? length : 63] = '\0';
-    DBG.printf("[MQTT] Cmd: %s = %s\n", cmd, payload_str);
+    const char* suffix = strstr(cmd, "/set");
+    if (!suffix) return;
+    size_t cmd_len = (size_t)(suffix - cmd);
+    if (cmd_len == 0 || cmd_len >= MQTT_CMD_NAME_MAX) {
+        DBG.println(F("[MQTT] Command name length invalid, ignored"));
+        return;
+    }
+    char cmd_name[MQTT_CMD_NAME_MAX];
+    memcpy(cmd_name, cmd, cmd_len);
+    cmd_name[cmd_len] = '\0';
+
+    char payload_str[MQTT_PAYLOAD_MAX + 1];
+    if (length == 0 || length > MQTT_PAYLOAD_MAX) {
+        DBG.printf("[MQTT] Payload empty or oversized (%u), ignored\n", length);
+        return;
+    }
+    memcpy(payload_str, payload, length);
+    payload_str[length] = '\0';
+    if (strlen(payload_str) != length) {
+        DBG.println(F("[MQTT] Payload contains NUL, ignored"));
+        return;
+    }
+    DBG.printf("[MQTT] Cmd: %s = %s\n", cmd_name, payload_str);
     
     // 检查配置指针有效性
     if (!m_config) {
@@ -751,7 +802,7 @@ void MQTTService::handleCommand(const char* topic, const char* payload, unsigned
     bool config_changed = false;
     
     // 根据命令类型处理
-    if (strcmp(cmd, "hid_report_mode") == 0) {
+    if (strcmp(cmd_name, "hid_report_mode") == 0) {
         uint8_t new_mode = 0;
         
         // 将字符串值转换为数字索引
@@ -761,13 +812,9 @@ void MQTTService::handleCommand(const char* topic, const char* payload, unsigned
             new_mode = 1;
         } else if (strcmp(payload_str, "%") == 0) {
             new_mode = 2;
-        } else {
-            // 尝试解析为数字（向后兼容）
-            new_mode = (uint8_t)atoi(payload_str);
-            if (new_mode > 2) {
-                DBG.printf("[MQTT] Invalid hid_report_mode value: %s\n", payload_str);
-                return;
-            }
+        } else if (!parseUint8Strict(payload_str, 0, 2, new_mode)) {
+            DBG.printf("[MQTT] Invalid hid_report_mode value: %s\n", payload_str);
+            return;
         }
         
         // 检查是否需要更新
@@ -777,11 +824,9 @@ void MQTTService::handleCommand(const char* topic, const char* payload, unsigned
             DBG.printf("[MQTT] hid_report_mode change requested: %d (%s)\n", new_mode, payload_str);
         }
     }
-    else if (strcmp(cmd, "buzzer_volume") == 0) {
-        uint8_t new_volume = (uint8_t)atoi(payload_str);
-        
-        // 验证范围 (0-100)
-        if (new_volume > 100) {
+    else if (strcmp(cmd_name, "buzzer_volume") == 0) {
+        uint8_t new_volume = 0;
+        if (!parseUint8Strict(payload_str, 0, 100, new_volume)) {
             DBG.printf("[MQTT] Invalid buzzer_volume value: %s (must be 0-100)\n", payload_str);
             return;
         }
@@ -793,11 +838,9 @@ void MQTTService::handleCommand(const char* topic, const char* payload, unsigned
             DBG.printf("[MQTT] buzzer_volume change requested: %d\n", new_volume);
         }
     }
-    else if (strcmp(cmd, "led_brightness") == 0) {
-        uint8_t new_brightness = (uint8_t)atoi(payload_str);
-        
-        // 验证范围 (0-100)
-        if (new_brightness > 100) {
+    else if (strcmp(cmd_name, "led_brightness") == 0) {
+        uint8_t new_brightness = 0;
+        if (!parseUint8Strict(payload_str, 0, 100, new_brightness)) {
             DBG.printf("[MQTT] Invalid led_brightness value: %s (must be 0-100)\n", payload_str);
             return;
         }
@@ -811,7 +854,7 @@ void MQTTService::handleCommand(const char* topic, const char* payload, unsigned
     }
     else {
         // 未知命令
-        DBG.printf("[MQTT] Unknown command: %s\n", cmd);
+        DBG.printf("[MQTT] Unknown command: %s\n", cmd_name);
         return;
     }
     

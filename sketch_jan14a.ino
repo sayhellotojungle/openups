@@ -18,17 +18,20 @@
 #include "src/bq24780s.h"
 #include "src/bq76920.h"
 #include "src/bms.h"
-#include "src/battery_chemistry.h"
 #include "src/power_management.h"
 #include "src/system_management.h"
 #include "src/WiFiManager.h"
 #include "src/time_utils.h"
 #include <SPIFFS.h>
+#include <esp_partition.h>
 #include "src/ups_hid_service.h"
 #include "src/mqtt_service.h"
 #include "src/XiaomiSensorBridge.h"
+#include "src/XiaomiBeaconBridge.h"
+#include <new>
 #include "src/shtc3.h"
 #include "src/webhook_manager.h"
+#include "src/crash_ring.h"
 
 // =============================================================================
 // OTA 固件特征标签
@@ -48,17 +51,18 @@ SystemManagement* systemManager = nullptr;
 WebServer* webServer = nullptr;
 WiFiManager* wifiManager = nullptr;
 
-System_Global_State globalSystemState;
 Configuration* systemConfig = nullptr;
 BMS_Config_t* bmsConfig = nullptr;
 Power_Config_t* powerConfig = nullptr;
 
 bool g_force_factory_reset = false;
 bool g_is_new_board = false;
+
 UPS_HID_Service* upsHidService = nullptr;
 MQTTService* mqttService = nullptr;
 SHTC3* shtc3 = nullptr;
 WebhookManager* webhookManager = nullptr;
+bool g_spiffs_available = false;
 
 // =============================================================================
 // Helper Functions
@@ -66,7 +70,7 @@ WebhookManager* webhookManager = nullptr;
 
 bool checkFactoryReset() {
   pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
-  char version[] = "SIG:OPENUPS-ESP32S3:VER:1.3.0";
+  char version[] = "SIG:OPENUPS-ESP32S3:VER:1.5.16";
   strcpy(FIRMWARE_ID_TAG, version);
   DBG.println(F("Checking for factory reset button..."));
   
@@ -117,6 +121,18 @@ bool detectBoardRevision() {
     DBG.printf_P(PSTR("Board: PULLUP=%d PULLDOWN=%d -> %s board\n"),
                    valUp, valDown, isNew ? "NEW" : "OLD");
     return isNew;
+}
+
+bool spiffsPartitionNeverFormatted() {
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                         ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
+  if (!part) return false;
+  uint8_t buf[16];
+  if (esp_partition_read(part, 0, buf, sizeof(buf)) != ESP_OK) return false;
+  for (size_t i = 0; i < sizeof(buf); i++) {
+    if (buf[i] != 0xFF) return false;
+  }
+  return true;
 }
 
 template<typename T>
@@ -254,6 +270,13 @@ bool initializeSystemModules() {
   }
   delay(1);
 
+  // Step 5.6: MiBeacon 蓝牙广播 (伪装领普温湿度计 KS2 / KS2BB)
+  // 额外通道：新旧板均启用，与 I2C 传感器桥接并存（桥接是独立的实体设备）
+  DBG.println(F("Step 5.6: Initializing MiBeacon bridge..."));
+  g_xiaomi_beacon = new (std::nothrow) XiaomiBeaconBridge();
+  if (!g_xiaomi_beacon) DBG.println(F("MiBeacon: insufficient memory, disabled"));
+  delay(1);
+
   // Step 6: SystemManagement
   DBG.println(F("Step 6: Initializing SystemManagement..."));
   // MQTT Service initialization (conditional based on config)
@@ -262,7 +285,7 @@ bool initializeSystemModules() {
   }
 
   // SystemManagement with optional MQTT service
-  systemManager = new SystemManagement(*hardware, bms, powerManagement, configManager, upsHidService, mqttService, xiaomiBridge, shtc3);
+  systemManager = new SystemManagement(*hardware, bms, powerManagement, configManager, upsHidService, mqttService, xiaomiBridge, shtc3, g_xiaomi_beacon);
   if (!systemManager->initialize()) {
     DBG.println(F("ERROR: Failed to initialize SystemManagement"));
     delete systemManager;
@@ -297,32 +320,62 @@ bool initializeSystemModules() {
 // =============================================================================
 
 void setup() {
+  CrashRing::begin();   // 黑匣子最先初始化：RTC 环形缓冲跨 panic/WDT 复位保留
   DBG.begin(115200);
 
+  // 任务看门狗说明：
+  // - IDF 启动时已自动初始化 task WDT（CONFIG_ESP_TASK_WDT_INIT=y, 超时 5s, 超时 panic 重启），
+  //   再调 esp_task_wdt_init 是二次初始化（返回 INVALID_STATE，无效）
+  // - 注册必须放在 setup() 末尾（enableLoopWDT 为 core 函数，见 esp32-hal）：此时 WiFi/SPIFFS 等长初始化已完成，
+  //   否则 setup 阻塞超 5s 就会触发看门狗复位
+
   // 初始化 SPIFFS 文件系统
-  if (!SPIFFS.begin(true)) {
-    DBG.println(F("SPIFFS: Mount failed, formatting..."));
-  } else {
-    DBG.println(F("SPIFFS: Mounted OK"));
+  g_force_factory_reset = checkFactoryReset();
+  g_is_new_board = detectBoardRevision();
+
+  bool spiffsReady = SPIFFS.begin(false);
+  if (!spiffsReady) {
+    bool neverFormatted = spiffsPartitionNeverFormatted();
+    if (neverFormatted) {
+      DBG.println(F("SPIFFS: No filesystem on partition, first-time format"));
+    } else if (g_force_factory_reset) {
+      DBG.println(F("SPIFFS: Mount failed, factory reset confirmed, formatting"));
+    } else {
+      DBG.println(F("SPIFFS: Mount failed, existing data preserved (hold reset at boot to force format)"));
+    }
+    if (neverFormatted || g_force_factory_reset) {
+      if (SPIFFS.format()) {
+        spiffsReady = SPIFFS.begin(false);
+      } else {
+        DBG.println(F("SPIFFS: Format failed"));
+      }
+    }
   }
+  g_spiffs_available = spiffsReady;
+  DBG.println(spiffsReady ? F("SPIFFS: Mounted OK") : F("SPIFFS: UNAVAILABLE, SPIFFS-backed features disabled"));
 
   // 初始化日志系统（DEBUG_MODE=1时生效）
   #if DEBUG_MODE
-  DebugLogger::getInstance().begin(SPIFFS, DEFAULT_LOG_MODE);
-  DBG.println(F("DebugLogger: Initialized"));
+  if (spiffsReady) {
+    DebugLogger::getInstance().begin(SPIFFS, DEFAULT_LOG_MODE);
+    DBG.println(F("DebugLogger: Initialized"));
+  }
   #endif
 
-  g_force_factory_reset = checkFactoryReset();
-  g_is_new_board = detectBoardRevision();
+  if (g_force_factory_reset) {
+    XiaomiBeaconBridge::erasePersisted();
+    DBG.println(F("MiBeacon: binding identity erased (factory reset)"));
+  }
 
   DBG.println(F("=== UPS Control System Starting ==="));
   DBG.printf_P(PSTR("Build: %s %s\n"), __DATE__, __TIME__);
 
   if (!initializeSystemModules()) {
     DBG.println(F("FATAL Error: System initialization failed"));
-    DBG.println(F("System will restart automatically..."));
-    delay(100);
-    while (1) delay(1000);
+    DBG.println(F("Restarting in 500ms..."));
+    delay(500);
+    // 此处尚未 enableLoopWDT()，while(1) 不会触发看门狗，设备会永久挂死
+    ESP.restart();
   }
   
   // WiFi setup - 统一使用begin()处理所有情况
@@ -332,8 +385,13 @@ void setup() {
   DBG.println(F("Starting WebServer..."));
   webServer->begin();
   
-  initTimeSystem(28800, systemConfig->ntp_server); 
-  
+  initTimeSystem(28800, systemConfig->ntp_server);
+
+  // 注册 loopTask 到任务看门狗：core 主循环每次进入 loop() 前自动喂狗。
+  // 必须在所有长耗时初始化（WiFi 连接/扫描、SPIFFS 格式化）之后，
+  // 否则 setup() 阻塞超过 5s（IDF 默认超时）会触发看门狗复位
+  enableLoopWDT();
+
   DBG.println(F("=== System Setup Complete ==="));
 }
 
@@ -342,6 +400,11 @@ void setup() {
 // =============================================================================
 
 void loop() {
+  // 喂狗由 core 主循环在每次 loop() 前自动执行（enableLoopWDT 注册后生效）
+  CrashRing::heartbeat(!systemManager ? 2 : (systemManager->isSystemReady() ? 0 : 1));
+#if DEBUG_MODE
+  DebugLogger::getInstance().service();
+#endif
   if (wifiManager) wifiManager->loop();
   updateTimeSystem();
   

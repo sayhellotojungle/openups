@@ -23,6 +23,10 @@ DebugLogger::DebugLogger()
     , m_serial_begun(false)
     , m_bufferCount(0)
     , m_linePos(0)
+    , m_clearState(0)
+    , m_clearAllWanted(false)
+    , m_clearCount(0)
+    , m_clearIdx(0)
     , m_lastFlushTime(0)
     , m_currentFileSize(0)
     , m_currentFileIndex(0)
@@ -377,7 +381,10 @@ size_t DebugLogger::buildTimestamp(char* buf, size_t size) {
 void DebugLogger::cleanupOldLogs() {
     if (!m_fs) return;
 
-    // NTP未同步时跳过清理（无法判断文件是否过期）
+    // 总量兜底不依赖时间同步：反复重启（boot-*.log、NTP 未同步）场景唯此一项能止血
+    trimToBudget();
+
+    // NTP未同步时跳过按天清理（无法判断文件是否过期）
     if (!isTimeSynced()) return;
 
     // 计算截止时间戳
@@ -426,6 +433,161 @@ void DebugLogger::cleanupOldLogs() {
         file = root.openNextFile();
     }
     root.close();
+}
+
+// ---------------------------------------------------------------------------
+// 总量预算与手动删除：反复重启场景的存储兜底（不依赖 NTP 同步）
+// ---------------------------------------------------------------------------
+
+namespace {
+struct LogFileInfo {
+    char path[40];
+    size_t size;
+    time_t mtime;
+};
+
+// 收集 /log 目录条目（调用方持有锁）。返回条数，total 输出总字节。
+size_t collectLogFiles(fs::FS& fs, LogFileInfo* out, size_t cap, size_t& total) {
+    total = 0;
+    size_t n = 0;
+    File root = fs.open("/log");
+    if (!root || !root.isDirectory()) {
+        if (root) root.close();
+        return 0;
+    }
+    File f = root.openNextFile();
+    while (f && n < cap) {
+        LogFileInfo& it = out[n];
+        snprintf(it.path, sizeof(it.path), "%s", f.path());
+        it.size = f.size();
+        it.mtime = f.getLastWrite();
+        total += it.size;
+        n++;
+        f.close();
+        f = root.openNextFile();
+    }
+    if (f) f.close();  // 超出 cap 时收尾
+    root.close();
+    return n;
+}
+}  // namespace
+
+void DebugLogger::trimToBudget() {
+    if (!m_fs) return;
+    if (!m_mutex || xSemaphoreTake(m_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return;
+
+    LogFileInfo files[32];
+    size_t total = 0;
+    const size_t n = collectLogFiles(*m_fs, files, 32, total);
+    if (n == 0 || total <= (size_t)LOG_TOTAL_BUDGET) {
+        xSemaphoreGive(m_mutex);
+        return;
+    }
+
+    // SPIFFS mtime = 写入时刻系统秒；NTP 未同步时各文件的 mtime 互相矛盾，
+    // 全部清零强制走文件名序（日期命名即时间序，boot-*.log 排最前优先回收）
+    if (!isTimeSynced()) {
+        for (size_t i = 0; i < n; i++) files[i].mtime = 0;
+    }
+    // 按修改时间升序（mtime 缺失退化为文件名序，日期命名时等效）
+    for (size_t i = 1; i < n; i++) {
+        for (size_t j = i; j > 0; j--) {
+            const bool older = files[j].mtime != files[j-1].mtime
+                ? (files[j].mtime < files[j-1].mtime && files[j].mtime != 0)
+                : (strcmp(files[j].path, files[j-1].path) < 0);
+            if (!older) break;
+            LogFileInfo t = files[j]; files[j] = files[j-1]; files[j-1] = t;
+        }
+    }
+
+    for (size_t i = 0; i < n && total > (size_t)LOG_TOTAL_BUDGET; i++) {
+        if (m_currentFilePath[0] && strcmp(files[i].path, m_currentFilePath) == 0)
+            continue;  // 不动正在写的文件，它只有一点点大
+        if (m_fs->remove(files[i].path)) total -= files[i].size;
+    }
+    // 当前文件若被外部删掉（预算内不太可能），复位跟踪，下次 flush 重开
+    if (m_currentFilePath[0] && !m_fs->exists(m_currentFilePath)) {
+        m_currentFilePath[0] = '\0';
+        m_currentFileSize = 0;
+    }
+    xSemaphoreGive(m_mutex);
+}
+
+bool DebugLogger::requestClearAll() {
+    if (!m_fs || !m_initialized) return false;
+    if (m_mutex && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    m_clearAllWanted = true;
+    m_clearState = 1;
+    if (m_mutex) xSemaphoreGive(m_mutex);
+    return true;
+}
+
+bool DebugLogger::requestDelete(const char* name) {
+    if (!m_fs || !m_initialized) return false;
+    if (!name || !name[0]) return false;
+    // 只收裸文件名，杜绝路径穿越
+    for (const char* p = name; *p; p++) {
+        if (*p == '/' || *p == '\\') return false;
+    }
+    if (strstr(name, "..")) return false;
+    if (strlen(name) > 34) return false;
+    if (m_mutex && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    bool ok = false;
+    if (!m_clearAllWanted && m_clearCount < 32) {
+        snprintf(m_clearPaths[m_clearCount], sizeof(m_clearPaths[0]),
+                 "/log/%s", name);
+        m_clearCount++;
+        m_clearState = 1;
+        ok = true;
+    }
+    if (m_mutex) xSemaphoreGive(m_mutex);
+    return ok;
+}
+
+void DebugLogger::service() {
+    if (!m_clearState || !m_fs || !m_initialized) return;
+
+    // 清空前先把挂起行落盘，使其一并进入快照删除（flushBuffer 自身要拿锁，须在锁外调）
+    if (m_clearAllWanted) flushBuffer();
+
+    if (!m_mutex || xSemaphoreTake(m_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return;
+
+    if (m_clearAllWanted) {
+        m_clearAllWanted = false;
+        LogFileInfo files[32];
+        size_t total = 0;
+        const size_t n = collectLogFiles(*m_fs, files, 32, total);
+        // 扫满 32 说明可能还有未列出的文件，保持 wanted 让排空后重扫一轮
+        m_clearAllWanted = (n >= 32);
+        m_clearCount = 0;
+        for (size_t i = 0; i < n && m_clearCount < 32; i++) {
+            snprintf(m_clearPaths[m_clearCount], sizeof(m_clearPaths[0]),
+                     "%s", files[i].path);
+            m_clearCount++;
+        }
+        m_clearIdx = 0;
+        // 正在写的文件同样纳入删除；复位跟踪，下一行日志重开新文件
+        m_currentFilePath[0] = '\0';
+        m_currentFileSize = 0;
+    }
+
+    if (m_clearIdx < m_clearCount) {
+        const char* path = m_clearPaths[m_clearIdx];
+        m_fs->remove(path);
+        if (m_currentFilePath[0] && strcmp(path, m_currentFilePath) == 0) {
+            m_currentFilePath[0] = '\0';
+            m_currentFileSize = 0;
+        }
+        m_clearIdx++;
+    }
+
+    if (m_clearIdx >= m_clearCount) {
+        m_clearCount = 0;
+        m_clearIdx = 0;
+        if (!m_clearAllWanted) m_clearState = 0;
+    }
+
+    xSemaphoreGive(m_mutex);
 }
 
 #endif // DEBUG_MODE

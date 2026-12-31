@@ -17,8 +17,6 @@ protected:
     bool isEmptyAnchor(const BMS_State& s, float cutoff_mA) const override;
     void fuseSoc(BMS_State& s, float soc_coulomb, float q_max) override;
     void updateTemporarySOH(BMS_State& bmsState) override;
-    void detectChargeSOHLearning(BMS_State& bmsState) override;
-    void onFullChargeAnchor(BMS_State& s) override;
 };
 
 #endif

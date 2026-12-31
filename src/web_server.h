@@ -20,7 +20,7 @@ private:
 
     // 辅助函数声明
     void setupHttpRoutes();
-    bool updateConfigurationFromRequest(const JsonDocument& doc, JsonDocument& errorDoc);
+    bool updateConfigurationFromRequest(const JsonDocument& doc, JsonDocument& errorDoc, ConfigCommitResult& commitResult);
     void sendErrorResponse(AsyncWebServerRequest *request, const String& message, int code);
     void sendConfigModeResponse(AsyncWebServerRequest *request);
 
@@ -42,17 +42,29 @@ private:
     };
     AuthSession sessions_[MAX_SESSIONS];
 
-    // 登录暴力破解限制：连续失败 5 次锁定 60 秒
-    uint8_t login_failures_;
-    unsigned long login_lockout_until_;
+    // 登录暴力破解限制：连续失败 5 次锁定 60 秒（按连接分别计数，
+    // 此前为全局计数——4 个不同客户端各失败 1 次即误伤所有后续登录。
+    // 浏览器 keep-alive 下同一客户端的连续尝试落在同一连接上，可被限流）
+    static const uint8_t MAX_LOGIN_TRACK = 4;
+    struct LoginTracker {
+        AsyncClient* client;
+        bool used;
+        uint8_t failures;
+        unsigned long lockout_until;
+    };
+    LoginTracker login_track_[MAX_LOGIN_TRACK];
 
-    // 化学类型切换待处理标记
-    bool chemistry_change_pending_ = false;
+    // WebSocket "get" 风暴限制：通知最小间隔
+    unsigned long last_ws_notify_ms_;
+
+    LoginTracker* loginTrackerFor(AsyncClient* client);
 
     bool isAuthenticated(AsyncWebServerRequest* request);
     bool ensureAuthenticated(AsyncWebServerRequest* request);
     const char* createSession();                                  // 返回新 token（指向内部存储）
+    const char* sessionTokenFromRequest(AsyncWebServerRequest* request); // Cookie 会话 token（无则 nullptr）
     bool checkSessionCookie(AsyncWebServerRequest* request);      // 校验并滑动续期
+    bool wsHandshakeOk(AsyncWebServerRequest* request);           // WebSocket 升级握手门卫
     void destroySessionFromRequest(AsyncWebServerRequest* request);
     void invalidateAllSessions();
     // 解析请求体中的 username/password；失败时已发送错误响应并返回 false
@@ -76,7 +88,7 @@ public:
     WebServer(ConfigManager* configMgr, SystemManagement* sysMgr, int port = 80);
     ~WebServer();
     bool begin();
-    void notifyClients();
+    void notifyClients(bool force = false);
     void cleanupWsClients();  // 定期清理断开的 WebSocket 客户端，防止内存泄漏
     
     // 页面处理函数
@@ -127,6 +139,7 @@ public:
     void handleWebhookGet(AsyncWebServerRequest* request);
     void handleWebhookPost(AsyncWebServerRequest* request);
     void handleWebhookTest(AsyncWebServerRequest* request);
+    void handleWebhookTestResult(AsyncWebServerRequest* request);
     void handleWebhookPresets(AsyncWebServerRequest* request);
 
     // WebSocket 事件处理

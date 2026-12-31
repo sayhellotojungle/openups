@@ -6,48 +6,55 @@
 // 基于实际NCM电池放电曲线，中段(20-80%)每3-5%一个点，底部加密
 static const uint16_t OCV_SOC_TABLE[][2] = {
     //  mV     SOC%
-    {4200, 100},
-    {4185,  98},
-    {4170,  97},
-    {4150,  96},
-    {4125,  93},
-    {4100,  91},
-    {4075,  89},
-    {4050,  87},
-    {4025,  84},
-    {4000,  82},
-    {3959,  79},
-    {3949,  78},
-    {3932,  75},
-    {3923,  73},
-    {3912,  70},
-    {3906,  68},
-    {3898,  65},
-    {3892,  63},
-    {3882,  60},
-    {3874,  58},
-    {3859,  55},
-    {3839,  52},
-    {3813,  49},
-    {3777,  47},
-    {3716,  44},
-    {3690,  41},
-    {3675,  38},
-    {3660,  35},
-    {3645,  31},
-    {3630,  28},
-    {3610,  24},
-    {3590,  21},
-    {3565,  18},
-    {3540,  15},
-    {3510,  12},
-    {3480,  10},
-    {3415,   7},
-    {3350,   5},
-    {3250,   3},
-    {3150,   2},
-    {3060,   1},
-    {3000,   0}
+    {4200,   100},
+    {4185,    98},
+    {4170,    97},
+    {4150,    96},
+    {4125,    93},
+    {4100,    91},
+    {4075,    89},
+    {4050,    87},
+    {4025,    84},
+    {4000,    82},
+    {3959,    79},
+    {3955,    78},
+    {3930,    76},
+    {3906,    73},
+    {3883,    71},
+    {3861,    68},
+    {3852,    67},
+    {3843,    66},
+    {3835,    65},
+    {3813,    63},
+    {3780,    59},
+    {3761,    56},
+    {3753,    55},
+    {3735,    53},
+    {3729,    52},
+    {3701,    48},
+    {3682,    45},
+    {3672,    44},
+    {3664,    43},
+    {3656,    42},
+    {3649,    41},
+    {3633,    37},
+    {3620,    33},
+    {3618,    32},
+    {3612,    30},
+    {3610,    29},
+    {3603,    26},
+    {3593,    22},
+    {3590,    21},
+    {3565,    18},
+    {3540,    15},
+    {3510,    12},
+    {3480,    10},
+    {3415,     7},
+    {3350,     5},
+    {3250,     3},
+    {3150,     2},
+    {3060,     1},
+    {3000,     0}
 };
 static const int OCV_TABLE_SIZE = sizeof(OCV_SOC_TABLE) / sizeof(OCV_SOC_TABLE[0]);
 
@@ -148,69 +155,4 @@ void BMS_NCM::updateTemporarySOH(BMS_State& bmsState) {
     float effective_capacity_ratio = charge_space + discharge_space;
 
     bmsState.temporary_soh = stats_.soh * effective_capacity_ratio;
-}
-
-void BMS_NCM::detectChargeSOHLearning(BMS_State& bmsState) {
-    float cutoff_current = config_.nominal_capacity_mAh / 20.0f;
-    
-    if (bmsState.current > cutoff_current) {
-        // 正在充电
-        if (!charge_soh_tracking_) {
-            // 充电刚开始，记录起点，重置CC累积（排除放电阶段的零漂累积）
-            charge_soh_tracking_ = true;
-            charge_soc_start_ = bmsState.soc;
-            cc_accumulated_raw_mAh_ = 0.0f;
-            charge_cc_raw_start_ = 0.0f;
-            DBG.printf_P(PSTR("BMS: Charge SOH tracking started at SOC=%.1f%%\n"), charge_soc_start_);
-        }
-    } else if (bmsState.current <= 0) {
-        // 充电停止：完成SOH计算（不再依赖满充）
-        if (charge_soh_tracking_) {
-            float delta_ah_raw = cc_accumulated_raw_mAh_ - charge_cc_raw_start_;
-            float delta_soc = bmsState.soc - charge_soc_start_;
-            float q_nominal = (float)config_.nominal_capacity_mAh;
-
-            if (delta_soc >= 20.0f && delta_ah_raw > 10.0f) {
-                float q_actual = delta_ah_raw / (delta_soc / 100.0f);
-                float soh_calc = (q_actual / q_nominal) * 100.0f;
-                float soh_new = 0.7f * stats_.soh + 0.3f * soh_calc;
-                soh_new = constrain(soh_new, 40.0f, 100.0f);
-
-                DBG.printf_P(PSTR("BMS: Charge SOH learned (end): dSOC=%.1f%% dAh_raw=%.1f "
-                    "Q_act=%.1f SOH_calc=%.1f%% -> SOH=%.1f%%\n"),
-                    delta_soc, delta_ah_raw, q_actual, soh_calc, soh_new);
-
-                stats_.soh = soh_new;
-                bmsState.soh = stats_.soh;
-                saveToStorage();
-            } else {
-                DBG.printf_P(PSTR("BMS: Charge SOH skipped (dSOC=%.1f%%, dAh=%.1f)\n"),
-                    delta_soc, delta_ah_raw);
-            }
-
-            charge_soh_tracking_ = false;
-        }
-    }
-}
-
-void BMS_NCM::onFullChargeAnchor(BMS_State& bmsState) {
-    // 充电阶段SOH学习：在基类重置 cc_accumulated_raw_mAh_ 之前结算
-    if (charge_soh_tracking_) {
-        float delta_ah_raw = cc_accumulated_raw_mAh_ - charge_cc_raw_start_;
-        float delta_soc = 100.0f - charge_soc_start_;
-        float q_nominal = (float)config_.nominal_capacity_mAh;
-
-        if (delta_soc > 1.0f && delta_ah_raw > 10.0f) {
-            float q_actual = delta_ah_raw / (delta_soc / 100.0f);
-            float soh_calc = (q_actual / q_nominal) * 100.0f;
-            float soh_new = 0.7f * stats_.soh + 0.3f * soh_calc;
-            soh_new = constrain(soh_new, 40.0f, 100.0f);
-            DBG.printf_P(PSTR("BMS: Charge SOH learned: dSOC=%.1f%% dAh_raw=%.1f "
-                "Q_act=%.1f SOH_calc=%.1f%% -> SOH=%.1f%%\n"),
-                delta_soc, delta_ah_raw, q_actual, soh_calc, soh_new);
-            stats_.soh = soh_new;
-            bmsState.soh = stats_.soh;
-        }
-        charge_soh_tracking_ = false;
-    }
 }

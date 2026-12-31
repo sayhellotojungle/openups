@@ -3,10 +3,14 @@
 #include "src/event_bus.h"
 #include "src/debug.h"
 
-WiFiManager::WiFiManager(HardwareInterface* hw) : hardware(hw), _lastConnectAttempt(0), _isAPMode(false), _lastTick(0) {
+static portMUX_TYPE g_wifiNetMux = portMUX_INITIALIZER_UNLOCKED;
+
+WiFiManager::WiFiManager(HardwareInterface* hw) : hardware(hw), _isAPMode(false), _lastConnectAttempt(0), _lastTick(0), _appliedNetValid(false), _reloadPending(false), _reloadAt(0) {
     memset(_ssid, 0, sizeof(_ssid));
     memset(_password, 0, sizeof(_password));
     memset(_deviceName, 0, sizeof(_deviceName));
+    memset(&_appliedNet, 0, sizeof(_appliedNet));
+    memset(&_pendingNet, 0, sizeof(_pendingNet));
 }
 
 void WiFiManager::begin(const Configuration* config) {
@@ -18,6 +22,8 @@ void WiFiManager::begin(const Configuration* config) {
     // 复制字符串到本地缓冲区，避免指针指向同一内存
     strlcpy(_ssid, config->wifi_ssid, sizeof(_ssid));
     strlcpy(_password, config->wifi_pass, sizeof(_password));
+    fillNetCfg(_appliedNet, *config);
+    _appliedNetValid = true;
 
     if (isSSIDEmpty()) {
         startAPMode();
@@ -27,7 +33,7 @@ void WiFiManager::begin(const Configuration* config) {
     DBG.print(F("WiFi: "));
     DBG.println(_ssid);
     WiFi.mode(WIFI_STA);
-    applyNetworkConfig(config);
+    applyNetworkConfig(_appliedNet);
 }
 
 void WiFiManager::generateDeviceName(const char* identifier) {
@@ -49,6 +55,28 @@ void WiFiManager::startAPMode(const char* apPassword) {
 
 void WiFiManager::loop() {
     unsigned long now = millis();
+
+    // 延迟应用待处理的网络配置（让 HTTP 响应先发出）
+    if (_reloadPending) {
+        NetCfg net;
+        unsigned long when;
+        bool due = false;
+        portENTER_CRITICAL(&g_wifiNetMux);
+        net = _pendingNet;
+        when = _reloadAt;
+        portEXIT_CRITICAL(&g_wifiNetMux);
+        if (now - when >= APPLY_DELAY) {
+            portENTER_CRITICAL(&g_wifiNetMux);
+            if (_reloadPending && _reloadAt == when) {
+                _reloadPending = false;
+                due = true;
+            }
+            portEXIT_CRITICAL(&g_wifiNetMux);
+        }
+        if (due) {
+            applyPendingNetwork(net);
+        }
+    }
 
     // 每秒执行一次周期性检查（包括 LED 更新和重连检测）
     if (now - _lastTick < TICK_INTERVAL) {
@@ -86,17 +114,49 @@ void WiFiManager::loop() {
     updateLEDStatus();
 }
 
-void WiFiManager::applyNetworkConfig(const Configuration* config) {
-    
-    if (config && config->use_static_ip) {
+void WiFiManager::fillNetCfg(NetCfg& dst, const Configuration& src) const {
+    strlcpy(dst.ssid, src.wifi_ssid, sizeof(dst.ssid));
+    strlcpy(dst.pass, src.wifi_pass, sizeof(dst.pass));
+    dst.useStatic = src.use_static_ip;
+    strlcpy(dst.ip, src.static_ip, sizeof(dst.ip));
+    strlcpy(dst.gateway, src.static_gateway, sizeof(dst.gateway));
+    strlcpy(dst.subnet, src.static_subnet, sizeof(dst.subnet));
+    strlcpy(dst.dns, src.static_dns, sizeof(dst.dns));
+}
+
+void WiFiManager::applyNetworkConfig(const NetCfg& net) {
+    // esp32 core 3.3.x 恢复 DHCP 的条件是 local_ip==0，INADDR_NONE(0xFFFFFFFF) 会被当作静态地址下发
+    IPAddress zero((uint32_t)0);
+    bool applied = false;
+
+    if (net.useStatic) {
         IPAddress ip, gw, sn, dns;
-        ip.fromString(config->static_ip);
-        gw.fromString(config->static_gateway);
-        sn.fromString(config->static_subnet);
-        dns.fromString(config->static_dns);
-        WiFi.config(ip, gw, sn, dns);
+        bool parsed = ip.fromString(net.ip) && sn.fromString(net.subnet);
+        if (!gw.fromString(net.gateway)) {
+            DBG.println(F("NetCfg: gateway invalid, use 0.0.0.0"));
+        }
+        if (!dns.fromString(net.dns)) {
+            DBG.println(F("NetCfg: dns invalid, use 0.0.0.0"));
+        }
+        if (parsed) {
+            applied = WiFi.config(ip, gw, sn, dns);
+            if (!applied) {
+                DBG.println(F("NetCfg: WiFi.config(static) failed, fallback DHCP"));
+            }
+        } else {
+            DBG.print(F("NetCfg: static ip/subnet invalid: "));
+            DBG.print(net.ip);
+            DBG.print('/');
+            DBG.println(net.subnet);
+        }
+        if (!applied) {
+            WiFi.config(zero, zero, zero);
+        }
     } else {
-        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+        applied = WiFi.config(zero, zero, zero);
+        if (!applied) {
+            DBG.println(F("NetCfg: WiFi.config(dhcp) failed"));
+        }
     }
 
     DBG.print(F("Connect: "));
@@ -140,21 +200,41 @@ void WiFiManager::onWiFiConfigChanged(EventType, void* param) {
 void WiFiManager::handleWiFiConfigChange(const Configuration* newConfig) {
     if (!newConfig) return;
 
-    // 检查配置是否真正变化（任一字段不同即需重连）
-    bool ssidChanged = (strcmp(_ssid, newConfig->wifi_ssid) != 0);
-    bool passChanged = (strcmp(_password, newConfig->wifi_pass) != 0);
+    NetCfg candidate;
+    fillNetCfg(candidate, *newConfig);
 
-    if (!ssidChanged && !passChanged) {
-        DBG.println(F("[WiFiMgr] WiFi config unchanged, skip reconnect"));
+    bool ssidChanged = !_appliedNetValid || strcmp(_appliedNet.ssid, candidate.ssid) != 0;
+    bool passChanged = !_appliedNetValid || strcmp(_appliedNet.pass, candidate.pass) != 0;
+    bool modeChanged = !_appliedNetValid || (_appliedNet.useStatic != candidate.useStatic);
+    bool paramsChanged = !_appliedNetValid ||
+                         strcmp(_appliedNet.ip, candidate.ip) != 0 ||
+                         strcmp(_appliedNet.gateway, candidate.gateway) != 0 ||
+                         strcmp(_appliedNet.subnet, candidate.subnet) != 0 ||
+                         strcmp(_appliedNet.dns, candidate.dns) != 0;
+
+    // DHCP 模式下静态参数未启用：仅保存，不触发重连
+    bool needsApply = ssidChanged || passChanged || modeChanged || (candidate.useStatic && paramsChanged);
+
+    _appliedNet = candidate;
+    _appliedNetValid = true;
+
+    if (!needsApply) {
+        DBG.println(F("[WiFiMgr] Network config saved, no active change, skip reconnect"));
         return;
     }
 
-    DBG.println(F("[WiFiMgr] WiFi config changed, applying new settings..."));
+    DBG.println(F("[WiFiMgr] Network config changed, reload scheduled"));
+    portENTER_CRITICAL(&g_wifiNetMux);
+    _pendingNet = candidate;
+    _reloadAt = millis();
+    _reloadPending = true;
+    portEXIT_CRITICAL(&g_wifiNetMux);
+}
 
-    // 复制新配置到本地缓冲区
-    strlcpy(_ssid, newConfig->wifi_ssid, sizeof(_ssid));
-    strlcpy(_password, newConfig->wifi_pass, sizeof(_password));
-    
+void WiFiManager::applyPendingNetwork(const NetCfg& net) {
+    strlcpy(_ssid, net.ssid, sizeof(_ssid));
+    strlcpy(_password, net.pass, sizeof(_password));
+
     _isAPMode = false;
     _lastConnectAttempt = 0;
 
@@ -165,13 +245,11 @@ void WiFiManager::handleWiFiConfigChange(const Configuration* newConfig) {
         return;
     }
 
-    // 先断开现有连接（延迟 500ms 清理资源）
     if (WiFi.status() == WL_CONNECTED) {
         DBG.println(F("[WiFiMgr] Disconnecting from current WiFi..."));
         WiFi.disconnect(true);
     }
 
-    // 切换到 STA 模式并应用新配置
     WiFi.mode(WIFI_STA);
-    applyNetworkConfig(newConfig);
+    applyNetworkConfig(net);
 }

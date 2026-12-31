@@ -12,6 +12,7 @@ PowerManagement::PowerManagement(const Power_Config_t& config, HardwareInterface
     , hal_(&hardware)
     , initialized_(false)
     , available_(false)
+    , gs_ref_(nullptr)
     , last_fast_update_(0)
     , last_medium_update_(0)
     , last_slow_update_(0)
@@ -28,15 +29,21 @@ PowerManagement::PowerManagement(const Power_Config_t& config, HardwareInterface
     , startup_time_(10000)  // 初始化为 10000，表示需要启动延迟
     , charge_mgmt_state_(CHARGE_STATE_IDLE)
     , last_stop_time_(0)
-    , suspend_retry_time_(0)
+    , suspend_start_time_(0)
+    , suspend_fault_time_(0)
     , adaptive_charge_current_(0)
     , i2c_error_count_(0)
+    , stop_pending_(false)
+    , stop_reason_(CHARGE_STOP_EXTERNAL)
+    , stop_was_charging_(false)
+    , stop_set_i2c_fault_(false)
+    , temp_stop_latched_(false)
+    , stop_first_attempt_time_(0)
+    , stop_next_attempt_time_(0)
+    , stop_attempt_count_(0)
     , config_update_pending_(false) {
 
-    // 初始化配置
-    memset(&config_, 0, sizeof(Power_Config_t));
-    
-    // 保存配置
+    // 保存配置（直接赋值即可，memset 再赋值是多余操作）
     config_ = config;
 }
 
@@ -191,7 +198,9 @@ void PowerManagement::update(System_Global_State& globalState) {
     if (!initialized_) {
         return;
     }
-    
+
+    gs_ref_ = &globalState;
+
     // 处理待更新的配置（优先执行，确保后续操作使用新配置）
     if (config_update_pending_) {
         applyPendingConfig(globalState);
@@ -311,35 +320,42 @@ bool PowerManagement::setChargingCurrent(uint16_t current_mA) {
         DBG.println("PowerManagement: Not initialized or available");
         return false;
     }
-    
+
     // 检查 AC 电源是否存在
     if (!ac_present_) {
         DBG.println("PowerManagement: AC not present, charging aborted");
         return false;
     }
-    
-    // 限制电流范围
-    if (current_mA > config_.max_charge_current || current_mA <= 0) {
+
+    // 限制电流范围：0 表示“不充电”，必须走 stopCharging()，
+    // 此前 <=0 被钳成最大电流，语义与“停止充电”相反
+    if (current_mA == 0) {
+        DBG.println(F("PowerManagement: Charge current 0 rejected (use stopCharging)"));
+        return false;
+    }
+    if (current_mA > config_.max_charge_current) {
         current_mA = config_.max_charge_current;
     }
-    
+
+    uint16_t charge_mv = effectiveChargeVoltage_mV();
+
     DBG.printf_P(PSTR("PowerManagement: Starting charging with %d mA\n"), current_mA);
-    
+
     // 1. 启用 BQ24780S 充电功能
     bool result = bq24780s_.setCharging(true);
     if (!result) {
         DBG.println("PowerManagement: Failed to enable charging");
         return false;
     }
-    
-    // 2. 设置充电电压为配置最大值
-    result = bq24780s_.setChargeVoltage(config_.charge_voltage_limit);
+
+    // 2. 设置充电电压为配置最大值（已钳位到化学硬上限）
+    result = bq24780s_.setChargeVoltage(charge_mv);
     if (!result) {
         DBG.println("PowerManagement: Failed to set charge voltage");
         bq24780s_.setCharging(false);
         return false;
     }
-    
+
     // 3. 设置充电电流
     result = bq24780s_.setChargeCurrent(current_mA);
     if (!result) {
@@ -347,60 +363,186 @@ bool PowerManagement::setChargingCurrent(uint16_t current_mA) {
         bq24780s_.setCharging(false);
         return false;
     }
-    
+
     // 4. 更新内部状态跟踪
     charge_start_time_ = millis();
     last_charge_current_mA_ = current_mA;
     adaptive_charge_current_ = current_mA;  // 初始化自适应电流
-    
+
     // 5. 点亮充电指示灯
     if (hal_ != nullptr) {
         hal_->setLED(CHARGING_LED_PIN, LED_MODE_ON);
     }
-    
+
     DBG.printf_P(PSTR("PowerManagement: Charging started - Voltage: %d mV, Current: %d mA\n"),
-                  config_.charge_voltage_limit, current_mA);
+                  charge_mv, current_mA);
 
     // 发布充电启动事件，将电流和电压打包为 uint32 传递
-    uint32_t charge_info = (uint32_t)current_mA | ((uint32_t)config_.charge_voltage_limit << 16);
+    uint32_t charge_info = (uint32_t)current_mA | ((uint32_t)charge_mv << 16);
     EventBus::getInstance().publish(EVT_PM_CHARGE_STARTED, &charge_info);
-    
+
     return true;
+}
+
+uint16_t PowerManagement::effectiveChargeVoltage_mV() const {
+    uint16_t v = config_.charge_voltage_limit;
+    if (charge_voltage_hard_max_mV_ > 0 && v > charge_voltage_hard_max_mV_) {
+        DBG.printf_P(PSTR("[PowerMgr] Charge voltage %d mV clamped to hard max %d mV\n"),
+                     v, charge_voltage_hard_max_mV_);
+        v = charge_voltage_hard_max_mV_;
+    }
+    return v;
+}
+
+bool PowerManagement::isChargingSessionActive() const {
+    return charge_start_time_ > 0 || charge_mgmt_state_ == CHARGE_STATE_ACTIVE;
+}
+
+bool PowerManagement::attemptChargerStop() {
+    if (!initialized_) {
+        return false;
+    }
+
+    bool inhibit_ok = bq24780s_.setCharging(false);
+    bool zero_ok = bq24780s_.setChargeCurrent(0);
+
+    if (inhibit_ok && zero_ok) {
+        return true;
+    }
+
+    if (bq24780s_.isChargingEnabled()) {
+        return false;
+    }
+
+    uint16_t readback_mA = 0;
+    if (!bq24780s_.getChargeCurrent(&readback_mA)) {
+        return false;
+    }
+    return readback_mA == 0;
+}
+
+void PowerManagement::finalizeConfirmedStop(unsigned long now) {
+    stop_pending_ = false;
+
+    charge_start_time_ = 0;
+    last_charge_current_mA_ = 0;
+    adaptive_charge_current_ = 0;
+    zero_current_detect_count_ = 0;
+    i2c_error_count_ = 0;
+
+    if (hal_ != nullptr) {
+        hal_->setLED(CHARGING_LED_PIN, LED_MODE_OFF);
+    }
+
+    if (stop_set_i2c_fault_) {
+        if (gs_ref_ != nullptr && gs_ref_->power.fault_type == POWER_FAULT_I2C_COMMUNICATION) {
+            gs_ref_->power.fault_type = POWER_FAULT_NONE;
+        }
+        stop_set_i2c_fault_ = false;
+    }
+
+    DBG.printf_P(PSTR("[ChargeStop] Confirmed reason=%d attempts=%lu\n"),
+                 static_cast<int>(stop_reason_), static_cast<unsigned long>(stop_attempt_count_));
+
+    if (!stop_was_charging_ && charge_mgmt_state_ != CHARGE_STATE_ACTIVE) {
+        return;
+    }
+
+    EventBus::getInstance().publish(EVT_PM_CHARGE_COMPLETE, nullptr);
+
+    switch (stop_reason_) {
+        case CHARGE_STOP_ZERO_CURRENT:
+            charge_mgmt_state_ = CHARGE_STATE_SUSPENDED_LOW_INPUT;
+            suspend_start_time_ = now;
+            break;
+
+        case CHARGE_STOP_CURRENT_EXCEEDED:
+        case CHARGE_STOP_I2C_WATCHDOG:
+        case CHARGE_STOP_OVER_TEMP:
+            charge_mgmt_state_ = CHARGE_STATE_SUSPENDED_FAULT;
+            suspend_fault_time_ = now;
+            break;
+
+        default:
+            charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
+            last_stop_time_ = now;
+            break;
+    }
+}
+
+uint8_t PowerManagement::stopReasonSeverity(ChargeStopReason_t reason) {
+    switch (reason) {
+        case CHARGE_STOP_ZERO_CURRENT:
+            return 1;
+
+        case CHARGE_STOP_CURRENT_EXCEEDED:
+        case CHARGE_STOP_I2C_WATCHDOG:
+        case CHARGE_STOP_OVER_TEMP:
+            return 2;
+
+        default:
+            return 0;
+    }
+}
+
+void PowerManagement::requestStopCharging(ChargeStopReason_t reason) {
+    unsigned long now = millis();
+
+    bool was_active = isChargingSessionActive();
+    if (!stop_pending_) {
+        DBG.println("PowerManagement: Stopping charging");
+        stop_pending_ = true;
+        stop_reason_ = reason;
+        stop_was_charging_ = was_active;
+        stop_first_attempt_time_ = now;
+        stop_next_attempt_time_ = now;
+        stop_attempt_count_ = 0;
+    } else {
+        if (was_active) {
+            stop_was_charging_ = true;
+        }
+        if (stopReasonSeverity(reason) > stopReasonSeverity(stop_reason_)) {
+            stop_reason_ = reason;
+        }
+    }
+
+    stop_attempt_count_++;
+    if (attemptChargerStop()) {
+        finalizeConfirmedStop(now);
+        return;
+    }
+
+    stop_next_attempt_time_ = now + STOP_RETRY_INTERVAL_MS;
+
+    unsigned long elapsed = now - stop_first_attempt_time_;
+    if (stop_attempt_count_ == 1 ||
+        (elapsed >= STOP_PENDING_LOG_INTERVAL_MS &&
+         (elapsed % STOP_PENDING_LOG_INTERVAL_MS) < STOP_RETRY_INTERVAL_MS)) {
+        DBG.printf_P(PSTR("[ChargeStop] Stop not confirmed reason=%d attempts=%lu\n"),
+                     static_cast<int>(reason), static_cast<unsigned long>(stop_attempt_count_));
+    }
+
+    if (gs_ref_ != nullptr && gs_ref_->power.fault_type == POWER_FAULT_NONE) {
+        gs_ref_->power.fault_type = POWER_FAULT_I2C_COMMUNICATION;
+        stop_set_i2c_fault_ = true;
+    }
+}
+
+void PowerManagement::handlePendingStop(unsigned long now) {
+    if (stop_attempt_count_ > 0 &&
+        static_cast<long>(now - stop_next_attempt_time_) < 0) {
+        return;
+    }
+    requestStopCharging(stop_reason_);
 }
 
 bool PowerManagement::stopCharging() {
     if (!initialized_) {
         return false;
     }
-    
-    DBG.println("PowerManagement: Stopping charging");
-    
-    // 1. 禁用 BQ24780S 充电功能
-    bool result = bq24780s_.setCharging(false);
-    if (!result) {
-        DBG.println("PowerManagement: Failed to disable charging");
-        return false;
-    }
-    
-    // 2. 设置充电电流为 0（确保完全关闭）
-    bq24780s_.setChargeCurrent(0);
-    
-    // 3. 重置内部状态跟踪
-    charge_start_time_ = 0;
-    last_charge_current_mA_ = 0;
-    adaptive_charge_current_ = 0;  // 重置自适应电流
-    
-    // 4. 关闭充电指示灯
-    if (hal_ != nullptr) {
-        hal_->setLED(CHARGING_LED_PIN, LED_MODE_OFF);
-    }
-    
-    DBG.println("PowerManagement: Charging stopped");
 
-    // 发布充电完成事件
-    EventBus::getInstance().publish(EVT_PM_CHARGE_COMPLETE, nullptr);
-
-    return true;
+    requestStopCharging(CHARGE_STOP_EXTERNAL);
+    return !stop_pending_;
 }
 
 bool PowerManagement::setDischargeCurrentLimit(uint16_t current_mA) {
@@ -492,6 +634,14 @@ void PowerManagement::applyPendingConfig(System_Global_State& globalState) {
     config_ = pending_config_;
     config_update_pending_ = false;
 
+    // 化学硬上限钳位：防止错误 charge_voltage_limit 落到寄存器
+    {
+        uint16_t hard = effectiveChargeVoltage_mV();
+        if (hard != config_.charge_voltage_limit) {
+            config_.charge_voltage_limit = hard;
+        }
+    }
+
     // BQ24800: VsysMin 变更时应用
     if (available_ && bq24780s_.getChipVariant() == BQ24780SConst::ChipVariant::BQ24800) {
         if (!bq24780s_.setVsysMin(config_.vsys_min_mV)) {
@@ -512,18 +662,56 @@ void PowerManagement::applyPendingConfig(System_Global_State& globalState) {
                 DBG.println(F("[PowerMgr] WARNING - Failed to update charge voltage"));
             }
         }
-        if (last_charge_current_mA_ > config_.max_charge_current) {
+        if (!stop_pending_ &&
+            !isBatteryTemperatureSafeForCharging(globalState.bms.temperature)) {
+            temp_stop_latched_ = true;
+            requestStopCharging(CHARGE_STOP_BATTERY_TEMP);
+        } else if (!stop_pending_ && last_charge_current_mA_ > config_.max_charge_current) {
             last_charge_current_mA_ = config_.max_charge_current;
             adaptive_charge_current_ = config_.max_charge_current;
             
             DBG.printf_P(PSTR("[PowerMgr] Adjusting charge current from %d to %d mA\n"),
                            last_charge_current_mA_, config_.max_charge_current);
             
-            setChargingCurrent(last_charge_current_mA_);
+            if (!setChargingCurrent(last_charge_current_mA_)) {
+                DBG.println(F("[PowerMgr] WARNING - Failed to lower charge current on config update"));
+            }
         }
     }
 }
 
+
+bool PowerManagement::isBatteryTemperatureSafeForCharging(float temperature) const {
+    if (!isfinite(temperature)) {
+        return false;
+    }
+    if (temperature < BATTERY_TEMP_VALID_MIN_C || temperature > BATTERY_TEMP_VALID_MAX_C) {
+        return false;
+    }
+    if (temperature < config_.charge_temp_low_limit || temperature > config_.charge_temp_high_limit) {
+        return false;
+    }
+    return true;
+}
+
+bool PowerManagement::temperatureAllowsChargeStart(float temperature) {
+    if (!isBatteryTemperatureSafeForCharging(temperature)) {
+        return false;
+    }
+    if (temp_stop_latched_) {
+        float band = TEMP_RECOVERY_HYSTERESIS_C;
+        float half_range = (config_.charge_temp_high_limit - config_.charge_temp_low_limit) * 0.5f;
+        if (band > half_range) {
+            band = half_range;
+        }
+        if (temperature < config_.charge_temp_low_limit + band ||
+            temperature > config_.charge_temp_high_limit - band) {
+            return false;
+        }
+        temp_stop_latched_ = false;
+    }
+    return true;
+}
 
 /**
  * @brief 智能充电规则评估并自动执行（带状态机）
@@ -541,40 +729,34 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
         DBG.println(F("[ChargeRule] System startup delay completed"));
     }
 
+    unsigned long current_time = millis();
+
+    if (stop_pending_) {
+        handlePendingStop(current_time);
+        return;
+    }
+
     // 仅在 AC 存在时评估充电规则
     if (!ac_present_) {
-        if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE) {
+        if (isChargingSessionActive()) {
             DBG.println(F("[ChargeRule] AC disconnected, stopping charging"));
-            stopCharging();
-            charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-            last_stop_time_ = millis();
+            requestStopCharging(CHARGE_STOP_AC_LOST);
         }
         return;
     }
 
-    unsigned long current_time = millis();
-
     // 检查 AC 电源稳定延迟
     if (config_.ac_stable_delay_ms > 0 && ac_connect_time_ > 0) {
-        unsigned long ac_stable_elapsed;
-        if (current_time >= ac_connect_time_) {
-            ac_stable_elapsed = current_time - ac_connect_time_;
-        } else {
-            ac_stable_elapsed = (0xFFFFFFFFUL - ac_connect_time_) + current_time + 1;
-        }
-        if (ac_stable_elapsed < config_.ac_stable_delay_ms) {
+        if (current_time - ac_connect_time_ < config_.ac_stable_delay_ms) {
             return;
         }
     }
 
     // 检查 BMS 数据有效性
     if (!globalState.bms.is_connected) {
-        if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE) {
+        if (isChargingSessionActive()) {
             DBG.println(F("[ChargeRule] BMS disconnected while charging, stopping"));
-            if (stopCharging()) {
-                charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-                last_stop_time_ = current_time;
-            }
+            requestStopCharging(CHARGE_STOP_BMS_LOST);
         }
         return;
     }
@@ -585,11 +767,8 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
         return;
     }
 
-    // 检查温度有效性
     float battery_temp = globalState.bms.temperature;
-    if (battery_temp < -50.0f || battery_temp > 100.0f) {
-        return;
-    }
+    bool temp_safe = isBatteryTemperatureSafeForCharging(battery_temp);
 
     // ==================== 状态机处理（优先于SOC检查，防止COOLDOWN被SOC卡死）====================
     if (charge_mgmt_state_ == CHARGE_STATE_COOLDOWN) {
@@ -606,12 +785,21 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
         if (current_soc >= config_.charge_soc_stop) {
             charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
             last_stop_time_ = current_time;
+            return;
+        }
+        // 挂起超过 60 秒后重新评估：此前唯一出口是 SOC>=停止阈值，
+        // 若挂起时 SOC 低于停止阈值（如 I2C 看门狗失败挂起），状态将永久卡死
+        // 重新评估时会经过温度/时间窗口等门控，安全
+        if (suspend_fault_time_ > 0 && current_time - suspend_fault_time_ >= 60000UL) {
+            DBG.println(F("[ChargeRule] Fault suspend timeout, re-evaluating charging"));
+            charge_mgmt_state_ = CHARGE_STATE_IDLE;
+            suspend_fault_time_ = 0;  // 清零：避免陈旧时间戳让下次挂起立即重评估
         }
         return;
     }
 
     if (charge_mgmt_state_ == CHARGE_STATE_SUSPENDED_LOW_INPUT) {
-        if (current_time >= suspend_retry_time_) {
+        if (current_time - suspend_start_time_ >= SUSPEND_RETRY_INTERVAL_MS) {
             charge_mgmt_state_ = CHARGE_STATE_IDLE;
         } else {
             return;
@@ -620,15 +808,19 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
 
     // ==================== SOC 强制停止区（优先级最高）====================
     if (current_soc >= config_.charge_soc_stop) {
-        if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE ||
-            (charge_mgmt_state_ == CHARGE_STATE_IDLE && globalState.power.charger_enabled)) {
+        if (isChargingSessionActive()) {
             DBG.printf_P(PSTR("[CR] SOC STOP: %.1f%% >= %.1f%%\n"),
                            current_soc, config_.charge_soc_stop);
-            if (stopCharging()) {
-                charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-                last_stop_time_ = current_time;
-            }
+            requestStopCharging(CHARGE_STOP_SOC);
         }
+        return;
+    }
+
+    if (!temp_safe && isChargingSessionActive()) {
+        temp_stop_latched_ = true;
+        DBG.printf_P(PSTR("[ChargeRule] Battery temp %.1f C outside charging range, stopping\n"),
+                     battery_temp);
+        requestStopCharging(CHARGE_STOP_BATTERY_TEMP);
         return;
     }
 
@@ -638,22 +830,23 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
 
         if (!rtc_valid) {
             if (current_soc < RTC_INVALID_SOC_START) {
-                if (charge_mgmt_state_ == CHARGE_STATE_IDLE) {
+                if (charge_mgmt_state_ == CHARGE_STATE_IDLE &&
+                    temperatureAllowsChargeStart(battery_temp)) {
                     DBG.println(F("[ChargeRule] RTC invalid & SOC low, emergency charging started"));
                     uint16_t emergency_current = config_.max_charge_current / 2;
                     bool success = setChargingCurrent(emergency_current);
                     if (success) {
                         charge_mgmt_state_ = CHARGE_STATE_ACTIVE;
                         adaptive_charge_current_ = emergency_current;
+                    } else {
+                        DBG.println(F("[ChargeRule] Emergency charge start failed"));
                     }
                 }
                 return;
             } else if (current_soc >= RTC_INVALID_SOC_STOP) {
-                if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE) {
+                if (isChargingSessionActive()) {
                     DBG.println(F("[ChargeRule] RTC invalid & SOC reached limit, emergency charging stopped"));
-                    stopCharging();
-                    charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-                    last_stop_time_ = current_time;
+                    requestStopCharging(CHARGE_STOP_RTC_LIMIT);
                 }
                 return;
             } else {
@@ -671,10 +864,8 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
         bool time_window_ok = isWithinTimeWindow(current_day, current_hour);
 
         if (!time_window_ok) {
-            if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE) {
-                stopCharging();
-                charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-                last_stop_time_ = current_time;
+            if (isChargingSessionActive()) {
+                requestStopCharging(CHARGE_STOP_TIME_WINDOW);
             }
             return;
         }
@@ -683,11 +874,7 @@ void PowerManagement::evaluateChargingRulesAndApply(System_Global_State& globalS
     // ==================== 强制启动区 ====================
     if (current_soc <= config_.charge_soc_start && charge_mgmt_state_ == CHARGE_STATE_IDLE) {
 
-        if (battery_temp < config_.charge_temp_low_limit) {
-            return;
-        }
-
-        if (battery_temp > config_.charge_temp_high_limit) {
+        if (!temperatureAllowsChargeStart(battery_temp)) {
             return;
         }
 
@@ -738,10 +925,25 @@ bool PowerManagement::isWithinTimeWindow(uint8_t current_day, uint8_t current_ho
     for (uint8_t i = 0; i < config_.charging_window_count; i++) {
         const ChargingTimeWindow_t& window = config_.charging_windows[i];
         
-        // 检查这一天是否在这个窗口的掩码中
-        if (window.day_mask & (1 << current_day)) {
-            // 检查小时是否在范围内
-            if (current_hour >= window.start_hour && current_hour < window.end_hour) {
+        bool today_enabled = (window.day_mask & (1 << current_day)) != 0;
+
+        if (window.start_hour < window.end_hour) {
+            // 同日窗口: [start, end)，仅由今天的星期决定
+            if (today_enabled && current_hour >= window.start_hour && current_hour < window.end_hour) {
+                return true;
+            }
+        } else if (window.start_hour > window.end_hour) {
+            // 跨午夜窗口: 由窗口开始日的星期决定整个窗口
+            // [start, 24) 属于今天，[0, end) 属于窗口开始日（昨天）的延伸段
+            uint8_t previous_day = (current_day + 6) % 7;
+            bool previous_day_enabled = (window.day_mask & (1 << previous_day)) != 0;
+            if ((today_enabled && current_hour >= window.start_hour) ||
+                (previous_day_enabled && current_hour < window.end_hour)) {
+                return true;
+            }
+        } else {
+            // start==end 视为全天窗口（如 22:00-22:00），按当前星期判断
+            if (today_enabled) {
                 return true;
             }
         }
@@ -866,7 +1068,14 @@ void PowerManagement::updateFault(System_Global_State& globalState) {
     if (prochot_pending_clear_ && (millis() - last_prochot_clear_time_ >= 60000UL)) {
         DBG.println(F("[PROCHOT] 60s timeout reached, clearing fault from globalState."));
         prochot_pending_clear_ = false;
-        if (globalState.power.fault_type == POWER_FAULT_CHIP_ERROR) {
+        // 清除全部 PROCHOT 派生故障：此前只清 CHIP_ERROR，
+        // OVER_CURRENT/SHORT_CIRCUIT/INPUT_UNDERVOLTAGE 会一直保留，
+        // 而 over_current_protection 每拍按 fault_type!=NONE 重算 →
+        // 一次 PROCHOT 事件即永久锁死故障态直至重启
+        if (globalState.power.fault_type == POWER_FAULT_CHIP_ERROR ||
+            globalState.power.fault_type == POWER_FAULT_OVER_CURRENT ||
+            globalState.power.fault_type == POWER_FAULT_SHORT_CIRCUIT ||
+            globalState.power.fault_type == POWER_FAULT_INPUT_UNDERVOLTAGE) {
             globalState.power.fault_type = POWER_FAULT_NONE;
         }
     }
@@ -879,10 +1088,12 @@ void PowerManagement::updateFault(System_Global_State& globalState) {
  *       实现"能充则充，不能充则降流，实在不行再挂起"的策略
  */
 void PowerManagement::maintainCharging(System_Global_State& globalState) {
-    // 充电未激活或无AC时，重置计数
-    if (charge_mgmt_state_ != CHARGE_STATE_ACTIVE || !ac_present_) {
+    if (stop_pending_ || charge_mgmt_state_ != CHARGE_STATE_ACTIVE || !ac_present_) {
         zero_current_detect_count_ = 0;
+        return;
     }
+
+    unsigned long current_time = millis();
 
     // SOC 已超过停止阈值时，不执行喂狗，避免干扰停充
     // 但需要保持charger_enabled状态，让evaluateChargingRulesAndApply处理停充
@@ -890,43 +1101,50 @@ void PowerManagement::maintainCharging(System_Global_State& globalState) {
         // 即使SOC超标，只要charger还在enabled，保持喂狗防止BQ24780S超时
         // 停充逻辑由evaluateChargingRulesAndApply的SOC STOP区处理
         if (last_charge_current_mA_ > 0 && available_) {
-            bq24780s_.setChargeCurrent(last_charge_current_mA_);
+            if (!bq24780s_.setChargeCurrent(last_charge_current_mA_)) {
+                i2c_error_count_++;
+            }
         }
         return;
     }
-    
-    unsigned long current_time = millis();
-    
-    // 以下终止条件和电流检测仅在充电激活时执行
-    if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE) {
-        // 【终止条件 1】总时长限制检查
-        if (charge_start_time_ > 0 && current_time - charge_start_time_ > config_.charge_timeout_ms) {
-            DBG.println(F("[ChargeMaint] Timeout reached, stopping charging"));
-            stopCharging();
-            charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-            last_stop_time_ = current_time;
-            return;
-        }
 
-        // 【终止条件 3】电流为零检测（无法充入）
-        if (last_charge_current_mA_ > 0) {
-            int16_t actual_current_mA = globalState.bms.current;
+    // 【终止条件 1】总时长限制检查
+    if (charge_start_time_ > 0 && current_time - charge_start_time_ > config_.charge_timeout_ms) {
+        DBG.println(F("[ChargeMaint] Timeout reached, stopping charging"));
+        requestStopCharging(CHARGE_STOP_TIMEOUT);
+        return;
+    }
 
-            if (actual_current_mA < MIN_CHARGE_CURRENT_MA) {
-                zero_current_detect_count_++;
+    // 【终止条件 3】电流为零检测（无法充入）
+    if (last_charge_current_mA_ > 0) {
+        int16_t actual_current_mA = globalState.bms.current;
 
-                if (zero_current_detect_count_ >= 3) {
-                    DBG.printf_P(PSTR("[ChargeMaint] Zero current detected %d times (actual=%dmA, set=%dmA), suspending charging\n"),
-                                   zero_current_detect_count_, actual_current_mA, last_charge_current_mA_);
-                    stopCharging();
-                    charge_mgmt_state_ = CHARGE_STATE_SUSPENDED_LOW_INPUT;
-                    suspend_retry_time_ = current_time + SUSPEND_RETRY_INTERVAL_MS;
-                    zero_current_detect_count_ = 0;
-                    return;
-                }
-            } else {
+        if (actual_current_mA < MIN_CHARGE_CURRENT_MA) {
+            zero_current_detect_count_++;
+
+            if (zero_current_detect_count_ >= 3) {
+                DBG.printf_P(PSTR("[ChargeMaint] Zero current detected %d times (actual=%dmA, set=%dmA), suspending charging\n"),
+                               zero_current_detect_count_, actual_current_mA, last_charge_current_mA_);
+                requestStopCharging(CHARGE_STOP_ZERO_CURRENT);
                 zero_current_detect_count_ = 0;
+                return;
             }
+        } else {
+            zero_current_detect_count_ = 0;
+        }
+    }
+
+    // 【SOC 降流】按期望曲线下调设定电流（只降不升，阶梯逼近线性）
+    // 设定高于期望（且差 > 步进）才下调
+    float taper_soc = globalState.bms.soc;
+    if (taper_soc >= 0.0f && taper_soc <= 100.0f && last_charge_current_mA_ > 0) {
+        const uint16_t target_mA = taperChargeCurrent_mA(taper_soc);
+        if (target_mA < last_charge_current_mA_ &&
+            (uint16_t)(last_charge_current_mA_ - target_mA) > CURRENT_TAPER_STEP_MA) {
+            DBG.printf_P(PSTR("[ChargeMaint] SOC %.1f%%: taper charge current %d -> %d mA\n"),
+                           taper_soc, last_charge_current_mA_, target_mA);
+            last_charge_current_mA_ = target_mA;
+            adaptive_charge_current_ = target_mA;
         }
     }
     
@@ -935,9 +1153,8 @@ void PowerManagement::maintainCharging(System_Global_State& globalState) {
         // 【安全校验】喂狗前必须校验电流不超过最大限制
         if (last_charge_current_mA_ > config_.max_charge_current) {
             DBG.printf_P(PSTR("[ChargeMaint] ERROR: Charge current %d mA exceeds max %d mA, stopping charging\n"),
-                           last_charge_current_mA_, config_.max_charge_current);
-            stopCharging();
-            charge_mgmt_state_ = CHARGE_STATE_SUSPENDED_FAULT;
+                            last_charge_current_mA_, config_.max_charge_current);
+            requestStopCharging(CHARGE_STOP_CURRENT_EXCEEDED);
             return;
         }
         
@@ -949,21 +1166,44 @@ void PowerManagement::maintainCharging(System_Global_State& globalState) {
             // 喂狗失败，累加错误计数
             i2c_error_count_++;
             
-            // 连续 3 次喂狗失败，触发故障保护
+            // 连续 10 次喂狗失败，触发故障保护
             if (i2c_error_count_ >= MAX_I2C_ERRORS) {
-                DBG.println(F("[ChargeMaint] I2C watchdog failed, entering SUSPENDED_FAULT"));
-                stopCharging();
-                charge_mgmt_state_ = CHARGE_STATE_SUSPENDED_FAULT;
+                DBG.println(F("[ChargeMaint] I2C watchdog failed, stopping charging"));
+                requestStopCharging(CHARGE_STOP_I2C_WATCHDOG);
                 return;
             }
         }
     } else {
         // 电流为 0 或芯片不可用，停止充电
         DBG.println(F("[ChargeMaint] Charge current is 0 or chip unavailable, stopping charging"));
-        stopCharging();
-        charge_mgmt_state_ = CHARGE_STATE_COOLDOWN;
-        last_stop_time_ = current_time;
+        requestStopCharging(CHARGE_STOP_NO_CURRENT);
     }
+}
+
+/**
+ * @brief 按 SOC 计算降流期望电流（以用户设置的最大充电电流为基准）
+ * @param soc 当前 SOC (%)
+ * @return 期望充电电流 (mA)
+ * @note 单一规则：SOC<=80% 维持基准；80%→100% 从基准线性下降到下限 100mA。
+ *       结果钳到 [下限, 基准]，故基准本身低于下限时自然退化为维持基准（不升流）。
+ *       只计算期望值，是否下调（实际>期望）由调用方判定。
+ */
+uint16_t PowerManagement::taperChargeCurrent_mA(float soc) const {
+    const uint16_t base = config_.max_charge_current;
+
+    // 起点 SOC 之前：维持基准满流
+    if (soc <= SOC_TAPER_START_PCT) {
+        return base;
+    }
+
+    float t = (soc - SOC_TAPER_START_PCT) / (SOC_TAPER_END_PCT - SOC_TAPER_START_PCT);
+    if (t > 1.0f) t = 1.0f;
+
+    // 线性：基准(80%) → 下限(100%)，再钳到 [下限, 基准]
+    float target = (float)base + ((float)CURRENT_TAPER_FLOOR_MA - (float)base) * t;
+    if (target < (float)CURRENT_TAPER_FLOOR_MA) target = (float)CURRENT_TAPER_FLOOR_MA;
+    if (target > (float)base) target = (float)base;
+    return (uint16_t)(target + 0.5f);
 }
 
 /**
@@ -979,30 +1219,35 @@ void PowerManagement::checkOverTemperatureProtection(System_Global_State& global
     float temp_threshold = config_.over_temp_threshold;
     float temp_hysteresis = 10.0f;  // 10°C 迟滞，防止边界震荡
     
-    // 温度有效性检查（排除传感器异常值）
-    bool board_temp_valid = (board_temp >= -50.0f && board_temp <= 150.0f);
-    bool env_temp_valid = (env_temp >= -50.0f && env_temp <= 150.0f);
-    
+    // 温度有效性检查（排除传感器异常值；NAN = NTC 开路/短路）
+    bool board_temp_valid = !isnan(board_temp) && (board_temp >= -50.0f && board_temp <= 150.0f);
+    bool env_temp_valid = !isnan(env_temp) && (env_temp >= -50.0f && env_temp <= 150.0f);
+
+    // 失效保护：任一 NTC 无效时视为危险，禁止继续充电
+    // （此前无效温度被跳过，传感器故障时过温保护完全失效）
+    bool sensor_fault = !board_temp_valid || !env_temp_valid;
+
     // 只要有一个温度超过阈值即触发保护
-    bool over_temp = (board_temp_valid && board_temp > temp_threshold) || 
+    bool over_temp = sensor_fault ||
+                     (board_temp_valid && board_temp > temp_threshold) ||
                      (env_temp_valid && env_temp > temp_threshold);
-    
-    // 恢复条件：两个温度都需要低于（阈值 - 10°C）才解除保护
+
+    // 恢复条件：两个温度都需要低于（阈值 - 10°C）才解除保护；传感器故障期间不可恢复
     float recover_threshold = temp_threshold - temp_hysteresis;
-    bool temp_recovered = true;
+    bool temp_recovered = !sensor_fault;
     if (board_temp_valid && board_temp > recover_threshold) {
         temp_recovered = false;
     }
     if (env_temp_valid && env_temp > recover_threshold) {
         temp_recovered = false;
     }
-    
+
     if (over_temp) {
         // 过温保护触发
         if (globalState.power.fault_type != POWER_FAULT_OVER_TEMPERATURE) {
             // 首次触发时记录日志
-            DBG.printf_P(PSTR("[OverTemp] Protection triggered! Board: %.1f°C, Env: %.1f°C, Threshold: %.1f°C\n"),
-                           board_temp, env_temp, temp_threshold);
+            DBG.printf_P(PSTR("[OverTemp] Protection triggered! Board: %.1f°C, Env: %.1f°C, Threshold: %.1f°C sensor_fault=%d\n"),
+                           board_temp, env_temp, temp_threshold, sensor_fault ? 1 : 0);
         }
         
         // 设置故障类型和过温保护标志
@@ -1012,8 +1257,7 @@ void PowerManagement::checkOverTemperatureProtection(System_Global_State& global
         // 如果正在充电，立即停止充电
         if (charge_mgmt_state_ == CHARGE_STATE_ACTIVE) {
             DBG.println(F("[OverTemp] Stopping charging due to over-temperature"));
-            stopCharging();
-            charge_mgmt_state_ = CHARGE_STATE_SUSPENDED_FAULT;
+            requestStopCharging(CHARGE_STOP_OVER_TEMP);
         }
         //@todo限制功率等
         

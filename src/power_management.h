@@ -28,6 +28,23 @@ typedef enum {
     CHARGE_STATE_SUSPENDED_FAULT            // 因故障挂起
 } Charge_Management_State_t;
 
+// 停充请求原因（用于停充确认后选择目标状态与日志）
+typedef enum {
+    CHARGE_STOP_SOC = 0,                    // SOC 达到停止阈值
+    CHARGE_STOP_TIME_WINDOW,                // 时间窗口结束
+    CHARGE_STOP_RTC_LIMIT,                  // RTC 无效应急充电达到上限 SOC
+    CHARGE_STOP_BATTERY_TEMP,               // 电池温度超出充电允许范围
+    CHARGE_STOP_AC_LOST,                    // AC 断开
+    CHARGE_STOP_BMS_LOST,                   // BMS 断连
+    CHARGE_STOP_TIMEOUT,                    // 充电总时长超时
+    CHARGE_STOP_ZERO_CURRENT,               // 持续零电流（输入不足）
+    CHARGE_STOP_NO_CURRENT,                 // 软件记录电流为 0 或芯片不可用
+    CHARGE_STOP_CURRENT_EXCEEDED,           // 电流超过最大限制
+    CHARGE_STOP_I2C_WATCHDOG,               // I2C 看门狗刷新连续失败
+    CHARGE_STOP_OVER_TEMP,                  // 板载过温保护
+    CHARGE_STOP_EXTERNAL                    // 外部模块调用（如 BMS 故障处理）
+} ChargeStopReason_t;
+
 
 // =============================================================================
 // 电源管理配置和数据结构
@@ -147,6 +164,13 @@ public:
     bool setDischargeCurrentLimit(uint16_t current_mA);
 
     /**
+     * @brief 设置充电电压硬上限（mV，按化学×串数派生）
+     * @param max_mv 0 表示未设置（不钳位）。由 SystemManagement 在 BMS/电源配置就绪时调用
+     * @note 防止 LFP 被错误配置成 NCM 电压充电
+     */
+    void setChargeVoltageHardMax(uint16_t max_mv) { charge_voltage_hard_max_mV_ = max_mv; }
+
+    /**
      * @brief 获取默认电源管理配置
      * @return 默认电源管理配置
      */
@@ -179,6 +203,7 @@ private:
     // 内部状态
     bool initialized_;
     bool available_;                    // 模块可用性标志
+    System_Global_State* gs_ref_;       // 当前周期全局状态引用（供停充确认时更新故障标志）
     uint32_t last_fast_update_;         // 快速更新时间戳
     uint32_t last_medium_update_;       // 中速更新时间戳
     uint32_t last_slow_update_;         // 慢速更新时间戳
@@ -210,15 +235,37 @@ private:
     // 充电状态机相关（防止震荡，支持自适应降流）
     Charge_Management_State_t charge_mgmt_state_;  // 当前充电管理状态
     unsigned long last_stop_time_;                 // 上次停止充电的时间戳 (用于计算冷却)
-    unsigned long suspend_retry_time_;             // 下次尝试恢复充电的时间戳
+    unsigned long suspend_start_time_;             // 进入低输入挂起的时间戳 (差值方式计算重试间隔，millis 回绕安全)
+    unsigned long suspend_fault_time_;             // 进入故障挂起的时间戳 (用于超时重试)
     uint16_t adaptive_charge_current_;             // 当前动态调整后的充电电流值
     uint32_t i2c_error_count_;                     // 连续 I2C 错误计数（用于故障保护）
+
+    // 待停充机制：停充未确认成功前禁止启动新充电、禁止刷新非零电流、禁止发布充电完成事件
+    bool stop_pending_;                            // 停充请求已发出但未确认硬件执行成功
+    ChargeStopReason_t stop_reason_;               // 本次停充请求的原因
+    bool stop_was_charging_;                       // 发出停充请求时是否存在充电会话（决定确认后是否发布完成事件）
+    bool stop_set_i2c_fault_;                      // 停充重试期间由本模块设置的 I2C 故障标志（成功时负责清除）
+    bool temp_stop_latched_;                       // 因电池温度停充的锁存标志（恢复启动需回到限值内侧迟滞带）
+    unsigned long stop_first_attempt_time_;        // 首次停充尝试时间戳（日志限频）
+    unsigned long stop_next_attempt_time_;         // 下次停充重试时间戳（millis 调度，非阻塞）
+    uint32_t stop_attempt_count_;                  // 停充尝试次数
     
     // 充电状态机常量
     static const unsigned long COOLDOWN_TIME_MS = 60000;           // 60 秒冷却时间
     static const unsigned long SUSPEND_RETRY_INTERVAL_MS = 30000;  // 30 秒重试间隔
+    static const unsigned long STOP_RETRY_INTERVAL_MS = 5000;      // 停充未确认时 5 秒重试
+    static const unsigned long STOP_PENDING_LOG_INTERVAL_MS = 60000; // 停充挂起状态日志限频
+    static constexpr float TEMP_RECOVERY_HYSTERESIS_C = 2.0f;      // 温度停充后恢复充电的迟滞带
+    static constexpr float BATTERY_TEMP_VALID_MIN_C = -50.0f;      // 电池温度有效测量范围下限
+    static constexpr float BATTERY_TEMP_VALID_MAX_C = 100.0f;      // 电池温度有效测量范围上限
     static const uint16_t MIN_CHARGE_CURRENT_MA = 20;             // 最小充电电流 20mA
     static const uint8_t MAX_I2C_ERRORS = 10;                      // 最大连续 I2C 错误次数
+
+    // 高 SOC 降流期望曲线（以用户设置的最大充电电流为基准，SOC 80%→100% 线性下降）
+    static constexpr float SOC_TAPER_START_PCT = 80.0f;               // 期望曲线起点的 SOC
+    static constexpr float SOC_TAPER_END_PCT = 100.0f;                // 期望曲线终点的 SOC
+    static const uint16_t CURRENT_TAPER_FLOOR_MA = 100;           // 期望电流下限 100mA
+    static const uint16_t CURRENT_TAPER_STEP_MA = 50;             // 每次下调的最小步进（防抖/阶梯）
     
     // RTC 无效时的应急充电阈值
     static constexpr float RTC_INVALID_SOC_START = 30.0f;
@@ -227,8 +274,13 @@ private:
     // 异步配置更新标记
     bool config_update_pending_;
     Power_Config_t pending_config_;
-    
-    
+
+    // 充电电压硬上限 (mV)，0=未设置。由外部按 chemistry×cell_count 写入
+    uint16_t charge_voltage_hard_max_mV_ = 0;
+
+    // 返回实际应写入硬件的充电电压（应用硬上限钳位）
+    uint16_t effectiveChargeVoltage_mV() const;
+
     // 私有辅助函数
     // 各层级具体实现
     void updateCriticalParameters(System_Global_State& globalState);    // 快速更新具体实现
@@ -256,6 +308,19 @@ private:
     
     // 充电维持逻辑（自适应降流）
     void maintainCharging(System_Global_State& globalState);
+
+    // 停充与温度保护辅助
+    bool isChargingSessionActive() const;
+    static uint8_t stopReasonSeverity(ChargeStopReason_t reason);
+    void requestStopCharging(ChargeStopReason_t reason);
+    bool attemptChargerStop();
+    void finalizeConfirmedStop(unsigned long now);
+    void handlePendingStop(unsigned long now);
+    bool isBatteryTemperatureSafeForCharging(float temperature) const;
+    bool temperatureAllowsChargeStart(float temperature);
+
+    // 按 SOC 降流期望曲线计算目标充电电流（以 max_charge_current 为基准，只降不升在调用处判定）
+    uint16_t taperChargeCurrent_mA(float soc) const;
     
     // 过温保护检查（板载温度 + 环境温度）
     void checkOverTemperatureProtection(System_Global_State& globalState);

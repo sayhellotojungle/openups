@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include "debug.h"
 
 class I2CInterface {
 public:
@@ -32,7 +33,32 @@ public:
 private:
     TwoWire* i2cBus;
     bool initialized;
-    
+    SemaphoreHandle_t i2cMutex;
+
+    // RAII 互斥锁：保证 I2C 事务跨任务原子性（web/MQTT 任务与主循环并发访问）
+    struct MutexGuard {
+        SemaphoreHandle_t& sem;
+        const char* op;
+        bool locked;
+        // 超时日志全局限频（5s 一条）：每个 MutexGuard 只存活一个事务，
+        // 若用实例成员限频，总线挂起时每次 20ms 超时都会各打一条 → 日志风暴
+        inline static unsigned long s_lastTimeoutLogMs = 0;
+        MutexGuard(SemaphoreHandle_t& s, const char* operation)
+            : sem(s), op(operation),
+              locked(s && xSemaphoreTake(s, pdMS_TO_TICKS(20)) == pdTRUE) {}
+        ~MutexGuard() {
+            if (locked) {
+                xSemaphoreGive(sem);
+            } else {
+                unsigned long now = millis();
+                if (now - s_lastTimeoutLogMs > 5000) {
+                    s_lastTimeoutLogMs = now;
+                    DBG.printf("I2C: lock timeout on %s (bus stuck?)\n", op);
+                }
+            }
+        }
+    };
+
     bool checkInitialized();
     static uint8_t CRC8(const uint8_t *ptr, uint8_t len);
 };

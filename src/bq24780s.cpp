@@ -139,14 +139,17 @@ bool BQ24780S::isConnected() {
         return false;
     }
     
-    // 检查缓存是否有效（1 秒内）
+    // 自适应缓存：正常时 5s 探测一次（正常数据流的成功读取会不断刷新缓存，
+    // 探测只是兜底）；探测失败时 1s 重试以快速发现恢复。
+    // 此前固定 1s：设备健康时总线每秒多一次无谓探测事务
     unsigned long current_time = millis();
-    if (current_time - last_connection_check_time_ < 1000UL) {
+    unsigned long ttl = last_connection_status_ ? 5000UL : 1000UL;
+    if (current_time - last_connection_check_time_ < ttl) {
         // 缓存有效期内直接返回上次结果
         return last_connection_status_;
     }
     
-    // 超过 1 秒，执行实际的 I2C 检测
+    // 超过缓存有效期，执行实际的 I2C 检测
     last_connection_status_ = i2c->isDeviceConnected(BQ24780SConst::ADDRESS);
     last_connection_check_time_ = current_time;
     

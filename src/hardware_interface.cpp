@@ -10,6 +10,7 @@ static HardwareInterface* g_hardware_instance = nullptr;
 HardwareInterface::HardwareInterface(uint8_t led_brightness, uint8_t buzzer_volume, bool buzzer_enabled, bool init_rgb)
     : init_rgb_(init_rgb), i2cInterface_(), system_status_(0), last_update_time_(0), last_led_update_time_(0),
       button_press_start_time_(0), flag_acok_changed_(false), flag_prochot_alert_(false),
+      prochot_low_latched_(false),
       flag_tbstat_changed_(false), flag_bms_alert_(false), flag_button_pressed_(false),
       button_state_(BTN_IDLE), last_acok_state_(false), last_prochot_state_(false),
       last_tbstat_state_(false), rgb_mode_(RGB_MODE_OFF), rgb_color_{0, 0, 0},
@@ -172,9 +173,12 @@ uint16_t HardwareInterface::readVoltage(uint8_t pin, float divider_ratio) {
 float HardwareInterface::readNTCTemperature(uint8_t pin, const uint16_t* table, size_t table_size) {
     uint32_t adc_val = filterADCRead(pin);
 
-    if (table_size < 2) return 25.0f;
-    if (adc_val <= table[0]) return -10.0f;
-    if (adc_val >= table[table_size - 1]) return -10.0f + (float)(table_size - 1);
+    if (table_size < 2) return NAN;
+    // NTC 开路/短路：ADC 饱和到表外，返回无效值，禁止伪装成 -10°C/+95°C
+    // （过温保护会把无效温度当作危险并挂起充电）
+    // 边界用严格不等：表端点仍视为合法温度
+    if (adc_val < table[0]) return NAN;
+    if (adc_val > table[table_size - 1]) return NAN;
 
     int left = 0, right = (int)table_size - 1;
     while (left < right - 1) {
@@ -183,7 +187,8 @@ float HardwareInterface::readNTCTemperature(uint8_t pin, const uint16_t* table, 
         else if (table[mid] < adc_val) left = mid;
         else right = mid;
     }
-    
+
+    if (table[right] <= table[left]) return NAN;
     float ratio = (float)(adc_val - table[left]) / (float)(table[right] - table[left]);
     return -10.0f + (float)left + ratio;
 }
@@ -244,7 +249,15 @@ void IRAM_ATTR HardwareInterface::handleAcokInterrupt() {
 }
 
 void IRAM_ATTR HardwareInterface::handleProchotInterrupt() {
-    if (g_hardware_instance) g_hardware_instance->flag_prochot_alert_ = true;
+    if (g_hardware_instance) {
+        // PROCHOT# 低电平有效。在 ISR 里锁存边沿时刻的电平：
+        // 短 LOW 脉冲可能在主循环处理标志前就已结束，处理时重读引脚会误判为"正常"，
+        // 导致过热故障丢失——因此 LOW 必须在这里锁存
+        if (digitalRead(BQ24780S_PROCHOT_PIN) == LOW) {
+            g_hardware_instance->prochot_low_latched_ = true;
+        }
+        g_hardware_instance->flag_prochot_alert_ = true;
+    }
 }
 
 void IRAM_ATTR HardwareInterface::handleTbstatInterrupt() {
@@ -269,7 +282,14 @@ void HardwareInterface::processInterruptFlags() {
     
     if (flag_prochot_alert_) {
         flag_prochot_alert_ = false;
-        bool state = digitalRead(BQ24780S_PROCHOT_PIN);
+        bool state;
+        if (prochot_low_latched_) {
+            // 曾出现过 LOW（过热）：按锁存电平上报，不重读引脚（脉冲可能已结束）
+            state = false;
+            prochot_low_latched_ = false;
+        } else {
+            state = digitalRead(BQ24780S_PROCHOT_PIN);
+        }
         last_prochot_state_ = state;
         EventBus::getInstance().publish(EVT_HW_PROCHOT_ALERT, &state);
     }
@@ -532,6 +552,9 @@ void HardwareInterface::updateBuzzer() {
             break;
             
         case BUZZER_MODE_BEEP_DOUBLE:
+            // 注意：原实现中"第二声结束→OFF"分支的条件与"第一声结束→静音"分支完全相同
+            // 且排在其后（else-if 链），永远走不到 → 无限"响-停-响-停"循环。
+            // 改为与 BEEP_TRIPLE 相同的 count 递进结构
             if (buzzer_beep_count_ == 0) {
                 analogWrite(BUZZER_PIN, buzzer_volume_);
                 buzzer_beep_on_ = true;
@@ -542,15 +565,17 @@ void HardwareInterface::updateBuzzer() {
                 buzzer_beep_on_ = false;
                 buzzer_last_time_ = current_time;
             } else if (!buzzer_beep_on_ && current_time - buzzer_last_time_ >= 400) {
-                analogWrite(BUZZER_PIN, buzzer_volume_);
-                buzzer_beep_on_ = true;
-                buzzer_beep_count_ = 2;
-                buzzer_last_time_ = current_time;
-            } else if (buzzer_beep_on_ && current_time - buzzer_last_time_ >= 200) {
-                analogWrite(BUZZER_PIN, 0);
-                buzzer_mode_ = BUZZER_MODE_OFF;
-                buzzer_beep_count_ = 0;
-                buzzer_beep_on_ = false;
+                buzzer_beep_count_++;
+                if (buzzer_beep_count_ > 2) {
+                    analogWrite(BUZZER_PIN, 0);
+                    buzzer_mode_ = BUZZER_MODE_OFF;
+                    buzzer_beep_count_ = 0;
+                    buzzer_beep_on_ = false;
+                } else {
+                    analogWrite(BUZZER_PIN, buzzer_volume_);
+                    buzzer_beep_on_ = true;
+                    buzzer_last_time_ = current_time;
+                }
             }
             break;
             

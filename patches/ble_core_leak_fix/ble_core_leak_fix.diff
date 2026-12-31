@@ -1,0 +1,182 @@
+diff --git "a/patches\\ble_core_leak_fix\\orig_BLEServer.h" "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEServer.h"
+index 909d46b..718ebc4 100644
+--- "a/patches\\ble_core_leak_fix\\orig_BLEServer.h"
++++ "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEServer.h"
+@@ -151,6 +151,7 @@ public:
+   BLEService *getServiceByUUID(BLEUUID uuid);
+   void start();
+   bool isStarted();
++  ~BLEServer();  // OpenUPS leak fix: cascade-delete service tree (deleted by BLEDevice::deinit)
+ #if !defined(CONFIG_BT_NIMBLE_EXT_ADV) || defined(CONFIG_BLUEDROID_ENABLED)
+   void advertiseOnDisconnect(bool enable);
+ #endif
+@@ -275,6 +276,7 @@ private:
+   void resetGATT();
+   bool setIndicateWait(uint16_t conn_handle);
+   void clearIndicateWait(uint16_t conn_handle);
++public:  // OpenUPS v1.5.2: raw ble_gap_adv_start GAP forward target (non-friend code)
+   static int handleGATTServerEvent(struct ble_gap_event *event, void *arg);
+ #endif
+ };  // BLEServer
+diff --git "a/patches\\ble_core_leak_fix\\orig_BLEServer.cpp" "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEServer.cpp"
+index 9a02248..0dfd612 100644
+--- "a/patches\\ble_core_leak_fix\\orig_BLEServer.cpp"
++++ "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEServer.cpp"
+@@ -197,6 +197,20 @@ uint32_t BLEServer::getConnectedCount() {
+   return m_connectedCount;
+ }  // getConnectedCount
+ 
++// OpenUPS core leak fix (duty-cycle BLE): BLEDevice::deinit() does
++// "delete m_pServer" but BLEServer had no destructor, so every service /
++// characteristic / descriptor allocated via createService() leaked on each
++// BLE init/deinit cycle. Cascade-delete the service tree here.
++// (BLEServer is a friend of BLEService, so the private dtor is deletable.)
++BLEServer::~BLEServer() {
++  BLEService *svc = m_serviceMap.getFirst();
++  while (svc != nullptr) {
++    BLEService *next = m_serviceMap.getNext();
++    delete svc;
++    svc = next;
++  }
++}
++
+ void BLEServer::start() {
+   if (m_gattsStarted) {
+     return;
+diff --git "a/patches\\ble_core_leak_fix\\orig_BLEService.cpp" "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEService.cpp"
+index a897e0b..e851afa 100644
+--- "a/patches\\ble_core_leak_fix\\orig_BLEService.cpp"
++++ "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEService.cpp"
+@@ -101,15 +101,23 @@ BLEService::~BLEService() {
+     if (m_pSvcDef->characteristics != nullptr) {
+       for (int i = 0; m_pSvcDef->characteristics[i].uuid != NULL; ++i) {
+         if (m_pSvcDef->characteristics[i].descriptors) {
+-          delete (m_pSvcDef->characteristics[i].descriptors);
++          delete[] (m_pSvcDef->characteristics[i].descriptors);
+         }
+       }
+-      delete (m_pSvcDef->characteristics);
++      delete[] (m_pSvcDef->characteristics);
+     }
+ 
+-    delete (m_pSvcDef);
++    delete[] (m_pSvcDef);
+   }
+ #endif
++  // OpenUPS core leak fix (duty-cycle BLE): cascade-delete characteristics
++  // (each ~BLECharacteristic cascade-deletes its descriptors)
++  BLECharacteristic *chr = m_characteristicMap.getFirst();
++  while (chr != nullptr) {
++    BLECharacteristic *next = m_characteristicMap.getNext();
++    delete chr;
++    chr = next;
++  }
+ }
+ 
+ /**
+@@ -538,7 +546,7 @@ bool BLEService::start() {
+       }
+       delete (m_pSvcDef[0].characteristics);
+     }
+-    delete (m_pSvcDef);
++    delete[] (m_pSvcDef);
+     m_pSvcDef = nullptr;
+   }
+ 
+diff --git "a/patches\\ble_core_leak_fix\\orig_BLECharacteristic.cpp" "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLECharacteristic.cpp"
+index f1ca4d5..136b559 100644
+--- "a/patches\\ble_core_leak_fix\\orig_BLECharacteristic.cpp"
++++ "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLECharacteristic.cpp"
+@@ -116,6 +116,13 @@ BLECharacteristic::BLECharacteristic(BLEUUID uuid, uint32_t properties) {
+  */
+ BLECharacteristic::~BLECharacteristic() {
+   //free(m_value.attr_value); // Release the storage for the value.
++  // OpenUPS core leak fix (duty-cycle BLE): cascade-delete descriptors (BLE2902 etc.)
++  BLEDescriptor *d = m_descriptorMap.getFirst();
++  while (d != nullptr) {
++    BLEDescriptor *next = m_descriptorMap.getNext();
++    delete d;
++    d = next;
++  }
+ }  // ~BLECharacteristic
+ 
+ /**
+@@ -125,13 +132,11 @@ BLECharacteristic::~BLECharacteristic() {
+  */
+ void BLECharacteristic::addDescriptor(BLEDescriptor *pDescriptor) {
+ #ifdef CONFIG_NIMBLE_ENABLED
+-  if (pDescriptor->getUUID() == BLEUUID(uint16_t(0x2902))) {
+-    log_i("NimBLE automatically creates the 0x2902 descriptor if a characteristic has a notification or indication property assigned to it.\n"
+-          "You should check the characteristic properties for notification or indication rather than adding the descriptor manually.\n"
+-          "This will be removed in a future version of the library.");
+-    pDescriptor->executeCreate(this);
+-    return;
+-  }
++  // OpenUPS fix: this NimBLE build does NOT auto-create the CCCD (verified:
++  // BLEService::start() builds ble_gatt_dsc_def strictly from m_descriptorMap,
++  // and no ble_gap_event SUBSCRIBE ever arrives without a registered CCCD).
++  // Register 0x2902 like any other descriptor; executeCreate() is the NimBLE no-op.
++  pDescriptor->executeCreate(this);
+ #endif
+   log_v(">> addDescriptor(): Adding %s to %s", pDescriptor->toString().c_str(), toString().c_str());
+   m_descriptorMap.setByUUID(pDescriptor->getUUID(), pDescriptor);
+diff --git "a/patches\\ble_core_leak_fix\\orig_BLEDevice.cpp" "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEDevice.cpp"
+index d897806..566ff80 100644
+--- "a/patches\\ble_core_leak_fix\\orig_BLEDevice.cpp"
++++ "b/<Arduino15>\\packages\\esp32\\hardware\\esp32\\3.3.11\\libraries\\BLE\\src\\BLEDevice.cpp"
+@@ -1094,6 +1094,29 @@ void BLEDevice::deinit(bool release_memory) {
+     m_pScan->stop();
+   }
+ 
++  // Always deinit the BLE stack
++#ifdef CONFIG_BLUEDROID_ENABLED
++  esp_bluedroid_disable();
++  esp_bluedroid_deinit();
++#endif
++
++#if defined(CONFIG_NIMBLE_ENABLED)
++  nimble_port_stop();
++  nimble_port_deinit();
++#endif
++
++#if defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE)
++  hostedDeinitBLE();
++#endif
++
++#if CONFIG_BT_CONTROLLER_ENABLED
++  esp_bt_controller_disable();
++  esp_bt_controller_deinit();
++#endif
++
++  // OpenUPS core leak fix (duty-cycle BLE): delete BLE objects only AFTER the
++  // host/controller is fully stopped, so no in-flight host event can observe
++  // the (now cascade-deleting) service/characteristic objects.
+   // Delete all BLE objects
+   if (m_bleAdvertising != nullptr) {
+     delete m_bleAdvertising;
+@@ -1117,25 +1140,6 @@ void BLEDevice::deinit(bool release_memory) {
+ 
+   // Clear the connected clients map
+   m_connectedClientsMap.clear();
+-  // Always deinit the BLE stack
+-#ifdef CONFIG_BLUEDROID_ENABLED
+-  esp_bluedroid_disable();
+-  esp_bluedroid_deinit();
+-#endif
+-
+-#if defined(CONFIG_NIMBLE_ENABLED)
+-  nimble_port_stop();
+-  nimble_port_deinit();
+-#endif
+-
+-#if defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE)
+-  hostedDeinitBLE();
+-#endif
+-
+-#if CONFIG_BT_CONTROLLER_ENABLED
+-  esp_bt_controller_disable();
+-  esp_bt_controller_deinit();
+-#endif
+ 
+   // Only release memory if requested (this prevents reinitialization)
+   if (release_memory) {

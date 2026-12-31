@@ -23,14 +23,7 @@
 #define PREFS_KEY_ACC_CHARGE    "bms_acc_ch"
 #define PREFS_KEY_ACC_DISCHARGE "bms_acc_dch"
 #define PREFS_KEY_CC_RAW_MAH    "bms_cc_raw"
-#define PREFS_KEY_SOH_LEARNING  "bms_soh_lr"
-#define PREFS_KEY_SOH_SOC_START "bms_soh_ss"
-#define PREFS_KEY_SOH_AH_START  "bms_soh_as"
-#define PREFS_KEY_SOH_LRN_TIME  "bms_soh_lt"
 #define PREFS_KEY_PARTIAL_CYCLES "bms_pcycle"
-#define PREFS_KEY_CHG_SOH_TRACK "bms_chg_tr"
-#define PREFS_KEY_CHG_SOH_SOC   "bms_chg_ss"
-#define PREFS_KEY_CHG_SOH_CC    "bms_chg_cc"
 #define PREFS_KEY_DATA_CHEM     "bms_chem"    // 学习数据所属化学类型
 #define PREFS_KEY_CC_OFFSET     "bms_cc_ofs"  // 库仑计零点偏置 (LSB)
 #define PREFS_KEY_SOC_ERR_EST   "bms_soc_err" // SOC 估计误差预算 (%)
@@ -62,8 +55,7 @@ typedef struct {
 typedef struct {
     bool is_learning;
     float soc_start;            // 学习开始时的 SOC (%)
-    float ah_start;             // 学习开始时的原始库仑计累积值 (mAh)
-    unsigned long learning_start_time;
+    double ah_start;
 } SOH_Learning_Context_t;
 
 #define BMS_CONFIG_VERSION 2
@@ -92,6 +84,7 @@ enum PendingFETAction {
     FET_ACTION_ENABLE_DISCHARGE,
     FET_ACTION_DISABLE_CHARGE,
     FET_ACTION_ENABLE_CHARGE,
+    FET_ACTION_DISABLE_BOTH,        // 同时关 CFET+DFET（单槽下 disableCharge+disableDischarge 会互相覆盖）
     FET_ACTION_ENTER_SHIP_MODE,
     FET_ACTION_EMERGENCY_SHUTDOWN,
 };
@@ -139,8 +132,9 @@ protected:
     virtual void updateTemporarySOH(BMS_State& bmsState) = 0;
     // 静置 ΔSOC 法 SOH 学习是否启用（LFP 禁用：循环论证）
     virtual bool restSohLearningEnabled() const { return true; }
-    // 充电阶段 ΔSOC 法 SOH 学习（NCM 实现；LFP 空实现）
-    virtual void detectChargeSOHLearning(BMS_State& bmsState) {}
+    virtual void resetAnchorTracking(bool reset_timing) {}
+    void invalidateLearning();
+    void recordSohPoint(BMS_State& s, float soc);
     // 锚点事件回调（基类在重置 cc_accumulated_raw_mAh_ 之前调用，
     // 子类在此结算化学相关的 SOH 学习）
     virtual void onFullChargeAnchor(BMS_State& s) {}
@@ -157,6 +151,9 @@ public:
     // CFET Control
     bool disableCharge();
     bool enableCharge();
+
+    // 同时关断充放电 FET（过温/过流等保护用；单槽队列下不可连调 disableCharge+disableDischarge）
+    bool disableBothFETs();
 
     bool enterShipMode();
     bool isInitialized() const { return initialized_; }
@@ -218,6 +215,14 @@ public:
     bool charge_enabled_;
     uint8_t i2c_failure_count_;
     bool i2c_power_enabled_;
+
+    // OV/UV 故障迟滞锁存：触发用阈值，恢复用 recover 阈值，
+    // 防止 ADC 1-2mV 波动在阈值处反复翻转故障状态
+    bool ov_fault_latched_;
+    bool uv_fault_latched_;
+
+    // 芯片初始化降级后的定期重试
+    unsigned long last_init_retry_;
     
     unsigned long last_fast_update_;
     unsigned long last_medium_update_;
@@ -226,9 +231,9 @@ public:
     unsigned long last_day_update_;
     unsigned long last_cc_update_;
     
-    float current_remaining_capacity;
-    float accumulated_charge_mAh;
-    float accumulated_discharge_mAh;
+    double current_remaining_capacity;
+    double accumulated_charge_mAh;
+    double accumulated_discharge_mAh;
     bool cc_ready_pending_;
     
     bool soc_initialized_;
@@ -255,11 +260,12 @@ public:
     // 满充/放空校准锚点
     bool full_charge_calibrated_;
     bool empty_discharge_calibrated_;
+    bool provisional_empty_ = false;
     unsigned long last_full_charge_time_;
     unsigned long last_empty_discharge_time_;
     
     // SOH学习专用的原始库仑计累积(不受SOH缩放影响)
-    float cc_accumulated_raw_mAh_;
+    double cc_accumulated_raw_mAh_;
 
     // ==================== 库仑计精度：零点偏置/丢窗补偿/误差预算 ====================
     // 零点偏置是板级属性（检流电阻+AFE失调），不随电池组重置。
@@ -271,6 +277,7 @@ public:
     static const uint16_t CC_ZERO_BLOCK_SAMPLES = 1200;  // 块平均样本数（250ms/样 ≈ 5分钟）
 
     unsigned long last_cc_read_ms_ = 0;   // 上次成功读CC的时刻（丢窗补偿基准）
+    bool ccFresh() const { return last_cc_read_ms_ && millis() - last_cc_read_ms_ <= 5000; }
     int16_t latest_current_mA_ = 0;       // 最近一次电流读数（丢窗补偿用）
 
     // SOC 估计误差预算 (%)：时间×残余偏置上界 + 吞吐×增益不确定度累积，
@@ -280,10 +287,7 @@ public:
     float getSocErrorEstimate() const { return soc_error_est_pct_; }
     float getCCOffsetLsb() const { return cc_offset_lsb_; }
     
-    // 充电阶段SOH学习
-    bool charge_soh_tracking_;
-    float charge_soc_start_;
-    float charge_cc_raw_start_;
+    bool rest_sampled_ = false;
     
     // 循环计数-分数累积
     float partial_cycles_;
@@ -295,6 +299,8 @@ public:
     // FET操作队列
     volatile PendingFETAction pending_fet_action_;
     void processPendingFETAction();
+    // 安全动作（紧急关机/Ship Mode）在未执行前不可被后续 enable/disable 覆盖
+    bool queueFETAction(PendingFETAction action);
     
     void updateSOC(BMS_State& bmsState);
     void updateFaultLogic(BMS_State& bmsState);

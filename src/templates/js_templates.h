@@ -18,6 +18,8 @@ function toast(msg,type){var c=document.getElementById('toastBox');if(!c)return;
 // === 多语言支持 ===
 var LANG_DATA={
 zh:{
+jsCalRetry:"重新加载",
+jsCalSaveFailed:"保存失败",socCalHint:"待校准",
 pageTitle:"UPS 控制中心",connecting:"连接中",connected:"已连接",disconnected:"断开",
 realtime:"实时监控",navStatus:"📊 状态概览",navBms:"🔋 BMS 状态",navPower:"⚡ 电源状态",navConfig:"⚙️ 系统配置",navOta:"📦 固件升级",btnRestart:"重启设备",btnLogout:"退出登录",jsConfirmLogout:"确定要退出登录吗？",
 cardBattery:"🔋 电池状态",cardCells:"📊 单体电压",cardPower:"⚡ 电源状态",cardSystem:"🖥️ 系统状态",
@@ -33,7 +35,7 @@ cardVoltageCurrent:"🔌 电压 & 电流",cardProtection:"🛡️ 保护 & 均�
 lblTotalVoltage:"总电压",lblFaultType:"故障类型",lblBmsMode:"BMS 模式",lblScCurrent:"消耗电流",lblLastUpdate:"最后更新",
 cardCellDetail:"📊 单体电压详情",lblMax:"最高",lblMin:"最低",lblAvg:"平均",lblIrSample:"内阻采样（实验性功能）",
 cardBq76920Regs:"📋 BQ76920 寄存器状态",cardRawFiles:"📁 原始采样数据文件",cardLogFiles:"📁 日志文件",
-rawFilesDesc:"每分钟采集一次，保存在 SPIFFS 分区 /raw/ 目录下，保留 30 天",logFilesDesc:"系统日志文件，保存在 SPIFFS 分区 /log/ 目录下，保留 7 天",btnRefreshRaw:"刷新采样文件列表",btnRefreshLog:"刷新日志文件列表",btnClickLoad:"点击上方按钮加载",
+rawFilesDesc:"每分钟采集一次，保存在 SPIFFS 分区 /raw/ 目录下，保留 30 天",logFilesDesc:"系统日志文件，保存在 SPIFFS 分区 /log/ 目录下，保留 7 天且总量上限 1MB（超限自动从最旧删除）",btnRefreshRaw:"刷新采样文件列表",btnRefreshLog:"刷新日志文件列表",btnClearLog:"清空日志",btnDel:"删除",jsConfirmClearLog:"确定删除全部系统日志文件？",jsDelFailed:"删除失败",btnClickLoad:"点击上方按钮加载",
 scCollecting:"采集中",scNotCalculated:"未计算",scPerDay:"mAh/天)",
 cardInputPower:"🔌 输入电源",cardBatteryMon:"🔋 电池监测",cardChargeCtrl:"⚡ 充电控制",cardChipStatus:"💻 芯片状态",
 lblAcStatus:"AC 状态",lblInputPower:"输入功率",lblChargeEnable:"充电使能",lblHybrid:"混合模式",
@@ -46,7 +48,7 @@ cfgNtp:"🕐 时间同步配置",cfgNtpServer:"NTP 服务器:",
 cfgHid:"🎮 HID 配置",cfgHidService:"HID 服务:",cfgHidMode:"电量模式:",cfgMah:"毫安时 (mAh)",cfgMwh:"毫瓦时 (mWh)",cfgPct:"百分比 (%)（linux 选这个）",
 cfgMqtt:"📡 MQTT 配置（需要重启后生效）",cfgMqttService:"MQTT 服务:",cfgMqttBroker:"Broker 地址:",cfgMqttPort:"端口:",cfgMqttUser:"用户名:",cfgMqttPass:"密码:",cfgOptional:"可选",
 cfgEnabled:"启用",cfgBuzzer:"蜂鸣器:",cfgVolume:"音量:",cfgLedBrightness:"LED 亮度:",
-cfgXiaomi:"📡 小米传感器桥接",cfgXiaomiDesc:"通过I2C从机模拟SHTC3传感器，供米家温湿度计2读取UPS数据。仅新版PCB支持。电池温度→温度，SOC→湿度。(配置后需要重启生效)",cfgSensorBridge:"传感器桥接:",
+cfgXiaomi:"📡 小米传感器桥接",cfgXiaomiDesc:"通过I2C从机模拟SHTC3传感器，供米家温湿度计2读取UPS数据。仅新版PCB支持。电池温度→温度，SOC→湿度。(配置后需要重启生效)旧的解决方案，现在已经不推荐。",cfgSensorBridge:"传感器桥接:",cfgMiot:"📶 米家蓝牙广播",cfgMiotDesc:"本机伪装领普智能温湿度计KS2(KS2BB,MiBeacon加密广播)，经蓝牙网关上报UPS数据，无需实体小米传感器。新旧板均启用，与小米传感器桥接并存(各自独立设备)。电池温度→温度，SOC→湿度，SOH→电量；断电/恢复/告警→按键单击/双击/长按事件(可触发米家自动化)。BLE栈默认自动关闭以保WiFi/网页性能：米家添加设备或重配对前先点下方按钮开2分钟发现窗；绑定后数据经定时遥测窗上报，事件自动短暂开窗快播。",cfgMiotState:"绑定状态:",cfgMiotWin:"广播窗口:",miotPairBtn:"开启配对(2分钟)",miotUnbindBtn:"解除绑定",miotUnbindOk:"解绑请求已提交，请以绑定状态和广播窗口的显示为准。",miotWinDown:"已自动关闭(省内存)",miotWinSilent:"静默中",miotWinPair:"配对窗剩余{0}秒",miotWinTele:"遥测广播中",miotWinEvent:"事件广播中",miotPairOk:"配对请求已提交，请以绑定状态和广播窗口的显示为准。",miotOff:"未启用",miotUnbound:"未绑定(点开启配对后可被米家发现)",miotBound:"已绑定",miotBoundLogin:"已绑定(会话在线)",
 cfgCellCount:"电池串数:",cfgCells3:"3 串",cfgCells4:"4 串",cfgCells5:"5 串",cfgNominalCap:"标称容量:",
 cfgOvThreshold:"过压阈值:",cfgUvThreshold:"欠压阈值:",cfgOvRecover:"过压恢复:",cfgUvRecover:"欠压恢复:",
 cfgMaxCharge:"最大充电电流:",cfgMaxDischarge:"最大放电电流:",cfgShortCircuit:"短路阈值:",
@@ -92,8 +94,9 @@ jsWindow:"窗口 #",jsWeekday:"星期:",jsStart:"开始:",jsEnd:"结束:",jsDele
 jsNoWindows:"暂无窗口",
 jsSelectBin:"请选择 .bin 文件",jsReady:"就绪，点击升级",jsUploading:"上传中...",jsUpgradeSuccess:"升级成功，重启中...",jsUpgrading:"升级中...",jsRetry:"重新升级",jsNetworkError:"网络错误",
 jsSaveNetChange:"网络变动，保存成功。设备即将重启...",jsSaveSuccess:"保存成功",jsSaveFailed:"保存失败：",jsNetworkErr:"网络错误",jsSaving:"保存中...",
+jsSaveNetOk:"网络配置已保存并生效",jsSaveNetPending:"网络配置已提交，设备正在切换网络，结果未确认，请稍后刷新设备页面查看",jsSaveNetNewAddr:"请使用新地址访问设备：",
 jsEnterStaticIp:"请输入静态 IP",jsEnterCapacity:"请输入有效的电池容量",
-jsConfirmRestart:"确定要重启设备吗？\n\n设备将在重启后短暂离线。",jsNoAcRestart:"当前非 AC 供电模式，无法重启设备。\n\n请连接电源适配器后再尝试重启。",jsRestarting:"设备即将重启，请等待几秒后刷新页面。",
+jsConfirmRestart:"确定要重启设备吗？\n\n设备将在重启后短暂离线。",jsNoAcRestart:"当前非 AC 供电模式，无法重启设备。\n\n请连接电源适配器后再尝试重启。",jsRestarting:"设备即将重启，请等待几秒后刷新页面。",jsManualRestart:"配置已保存，部分变更需手动重启后生效",
 jsConfirmShip:"一旦进入此模式，需要点按对应的硬件开关才能启用电池\n\n确定要进入运输模式吗？",jsShipSuccess:"已进入运输模式！\n\nBMS 芯片已进入睡眠模式，需要点按硬件开关才能重新启用电池。",
 jsConfirmReset:"确定要重置电池数据吗？\n\n此操作将重置以下数据：\n- 电池健康度 (SOH) → 100%\n- 循环次数 → 0\n- 均衡统计数据 → 0\n- 库仑计累积值\n- SOH 学习数据\n\n重置后系统将从开路电压重新初始化 SOC。",
 jsLoading:"加载中...",jsNoData:"暂无数据文件",jsLoadFailed:"加载失败",jsCalSaved:"保存成功！",jsCalFailed:"保存失败：",jsCalRange:"系数范围 50-255",
@@ -103,6 +106,8 @@ navWebhook:"🔔 Webhook",whGlobalEnable:"全局启用",whDesc:"配置自定义 
 whPanelTitle:"🔔 Webhook 告警配置",whAddEndpoint:"添加推送规则",whSave:"保存配置",whDelete:"删除",whBasicConfig:"基础配置",whTrigger:"触发器",whAddTrigger:"＋ 添加触发器",whMsgTemplateOverride:"消息模板 (可选覆盖)",whTestSend:"🧪 测试发送",whType:"类型",whTrigValue:"值阈值触发",whTrigState:"状态变化触发",whMonitorValue:"监测值",whValTemp:"电池温度 (°C)",whValCurrent:"电池电流 (mA)",whValVoltage:"电池电压 (mV)",whValSoc:"SOC (%)",whValSoh:"SOH (%)",whValInputVoltage:"输入电压 (mV)",whValBoardTemp:"板温 (°C)",whMonitorState:"监测状态",whStateAc:"AC 电源",whStateCharger:"充电器",whStateBmsFault:"BMS 故障",whStatePowerFault:"电源故障",whStateSystem:"系统状态",whStatePowerMode:"电源模式",whStateEmergency:"紧急关机",whStateBalancing:"电池均衡",whCondition:"条件",whGt:"大于",whLt:"小于",whEq:"等于",whChange:"变化",whNe:"不等于",whThreshold:"阈值",whAlertLevel:"告警级别",whLevelInfo:"信息",whLevelWarn:"警告",whLevelCrit:"严重",whTitle:"标题",whDescription:"描述",whDedupKey:"去重键",whEndpointNum:"端点 #",whTriggerNum:"触发器 #",whPreset:"预置模板",whApplyPreset:"应用",whPresetPlaceholder:"选择预置模板…",whPresetApplied:"✅ 已应用预置",whPresetSelect:"请先选择预置模板"
 },
 en:{
+jsCalRetry:"Reload",
+jsCalSaveFailed:"Save failed",socCalHint:"Calibration due",
 pageTitle:"UPS Control Center",connecting:"Connecting",connected:"Connected",disconnected:"Disconnected",
 realtime:"Realtime",navStatus:"📊 Status",navBms:"🔋 BMS Status",navPower:"⚡ Power Status",navConfig:"⚙️ Configuration",navOta:"📦 Firmware Update",btnRestart:"Restart",btnLogout:"Log Out",jsConfirmLogout:"Log out?",
 cardBattery:"🔋 Battery",cardCells:"📊 Cell Voltages",cardPower:"⚡ Power",cardSystem:"🖥️ System",
@@ -118,7 +123,7 @@ cardVoltageCurrent:"🔌 Voltage & Current",cardProtection:"🛡️ Protection &
 lblTotalVoltage:"Total Voltage",lblFaultType:"Fault Type",lblBmsMode:"BMS Mode",lblScCurrent:"Consumption",lblLastUpdate:"Last Update",
 cardCellDetail:"📊 Cell Voltage Details",lblMax:"Max",lblMin:"Min",lblAvg:"Avg",lblIrSample:"IR Sample (Exp.)",
 cardBq76920Regs:"📋 BQ76920 Registers",cardRawFiles:"📁 Raw Sample Files",cardLogFiles:"📁 Log Files",
-rawFilesDesc:"Collected every minute, stored in SPIFFS /raw/, retained for 30 days",logFilesDesc:"System log files, stored in SPIFFS /log/, retained for 7 days",btnRefreshRaw:"Refresh Raw Files",btnRefreshLog:"Refresh Log Files",btnClickLoad:"Click above to load",
+rawFilesDesc:"Collected every minute, stored in SPIFFS /raw/, retained for 30 days",logFilesDesc:"System log files, stored in SPIFFS /log/, retained for 7 days with a 1MB total cap (oldest auto-deleted)",btnRefreshRaw:"Refresh Raw Files",btnRefreshLog:"Refresh Log Files",btnClearLog:"Clear Logs",btnDel:"Delete",jsConfirmClearLog:"Delete all system log files?",jsDelFailed:"Delete failed",btnClickLoad:"Click above to load",
 scCollecting:"Collecting",scNotCalculated:"Not calculated",scPerDay:"mAh/day)",
 cardInputPower:"🔌 Input Power",cardBatteryMon:"🔋 Battery Monitor",cardChargeCtrl:"⚡ Charge Control",cardChipStatus:"💻 Chip Status",
 lblAcStatus:"AC Status",lblInputPower:"Input Power",lblChargeEnable:"Charge Enable",lblHybrid:"Hybrid Mode",
@@ -131,7 +136,7 @@ cfgNtp:"🕐 Time Sync",cfgNtpServer:"NTP Server:",
 cfgHid:"🎮 HID Config",cfgHidService:"HID Service:",cfgHidMode:"Capacity Mode:",cfgMah:"mAh",cfgMwh:"mWh",cfgPct:"Percentage (%) (for Linux)",
 cfgMqtt:"📡 MQTT Config (restart required)",cfgMqttService:"MQTT Service:",cfgMqttBroker:"Broker:",cfgMqttPort:"Port:",cfgMqttUser:"Username:",cfgMqttPass:"Password:",cfgOptional:"Optional",
 cfgEnabled:"Enabled",cfgBuzzer:"Buzzer:",cfgVolume:"Volume:",cfgLedBrightness:"LED Brightness:",
-cfgXiaomi:"📡 Xiaomi Sensor Bridge",cfgXiaomiDesc:"Simulates SHTC3 via I2C slave for Mi Temperature/Humidity Monitor 2. New PCB only. Battery temp→Temp, SOC→Humidity. (Restart required)",cfgSensorBridge:"Sensor Bridge:",
+cfgXiaomi:"📡 Xiaomi Sensor Bridge",cfgXiaomiDesc:"Simulates SHTC3 via I2C slave for Mi Temperature/Humidity Monitor 2. New PCB only. Battery temp→Temp, SOC→Humidity. (Restart required) Legacy solution, no longer recommended.",cfgSensorBridge:"Sensor Bridge:",cfgMiot:"📶 Mi Home BLE Beacon",cfgMiotDesc:"Spoofs Linptech Smart Temperature/Humidity Monitor KS2 (KS2BB, encrypted MiBeacon) reported via BLE gateway, no physical Xiaomi sensor needed. Always on for both PCB revisions; coexists with the sensor bridge as an independent device. Battery temp→Temp, SOC→Humidity, SOH→Battery; power loss/restore/alert→click/double-click/long-press events (trigger Mi Home automations). The BLE stack stays off by default to protect Wi-Fi/web performance: press the button below to open a 2-minute pairing window before adding or re-pairing in Mi Home; after binding, data is reported via periodic telemetry windows and events open a short broadcast window automatically.",cfgMiotState:"Binding:",cfgMiotWin:"BLE Window:",miotPairBtn:"Start Pairing (2 min)",miotUnbindBtn:"Unbind",miotUnbindOk:"Unbind request submitted. Check Binding and BLE Window for the latest status.",miotWinDown:"Off (saves RAM)",miotWinSilent:"Silent",miotWinPair:"Pairing: {0}s left",miotWinTele:"Telemetry window",miotWinEvent:"Event window",miotPairOk:"Pairing request submitted. Check Binding and BLE Window for the latest status.",miotOff:"Disabled",miotUnbound:"Unbound (press Start Pairing to become discoverable)",miotBound:"Bound",miotBoundLogin:"Bound (session online)",
 cfgCellCount:"Cells:",cfgCells3:"3S",cfgCells4:"4S",cfgCells5:"5S",cfgNominalCap:"Capacity:",
 cfgOvThreshold:"OV Threshold:",cfgUvThreshold:"UV Threshold:",cfgOvRecover:"OV Recover:",cfgUvRecover:"UV Recover:",
 cfgMaxCharge:"Max Charge Current:",cfgMaxDischarge:"Max Discharge Current:",cfgShortCircuit:"Short Circuit:",
@@ -177,8 +182,9 @@ jsWindow:"Window #",jsWeekday:"Week:",jsStart:"Start:",jsEnd:"End:",jsDelete:"De
 jsNoWindows:"No windows",
 jsSelectBin:"Please select a .bin file",jsReady:"Ready, click to upgrade",jsUploading:"Uploading...",jsUpgradeSuccess:"Upgrade successful, restarting...",jsUpgrading:"Upgrading...",jsRetry:"Retry",jsNetworkError:"Network error",
 jsSaveNetChange:"Network changed, saved. Device will restart...",jsSaveSuccess:"Saved",jsSaveFailed:"Save failed: ",jsNetworkErr:"Network error",jsSaving:"Saving...",
+jsSaveNetOk:"Network settings saved and applied",jsSaveNetPending:"Network settings submitted, device is switching network. Result unconfirmed, refresh the device page later to check",jsSaveNetNewAddr:"Access the device at the new address: ",
 jsEnterStaticIp:"Please enter static IP",jsEnterCapacity:"Please enter valid battery capacity",
-jsConfirmRestart:"Restart device?\n\nDevice will be briefly offline.",jsNoAcRestart:"Cannot restart: not on AC power.\n\nPlease connect the power adapter first.",jsRestarting:"Device restarting, please wait and refresh.",
+jsConfirmRestart:"Restart device?\n\nDevice will be briefly offline.",jsNoAcRestart:"Cannot restart: not on AC power.\n\nPlease connect the power adapter first.",jsRestarting:"Device restarting, please wait and refresh.",jsManualRestart:"Settings saved; some changes require a manual restart",
 jsConfirmShip:"Entering ship mode requires a hardware button press to re-enable the battery.\n\nAre you sure?",jsShipSuccess:"Ship mode entered!\n\nBMS chip is now sleeping. Hardware button required to re-enable.",
 jsConfirmReset:"Reset battery data?\n\nThis will reset:\n- SOH → 100%\n- Cycle count → 0\n- Balancing stats → 0\n- Coulomb counter\n- SOH learning data\n\nSOC will be re-initialized from OCV.",
 jsLoading:"Loading...",jsNoData:"No data files",jsLoadFailed:"Load failed",jsCalSaved:"Saved!",jsCalFailed:"Failed: ",jsCalRange:"Range 50-255",
@@ -219,8 +225,6 @@ fetch('/api/set-lang',{method:'POST',headers:{'Content-Type':'application/json'}
 document.addEventListener('DOMContentLoaded',function(){iwCfg={ssid:$('ws').value,pass:$('wp').value,ipMode:$('ipMode').value,staticIp:$('sip').value,staticGateway:$('sgw').value,staticSubnet:$('ssn').value,staticDns:$('sdns').value};var cl=window.CURLANG||'zh';applyLang(cl);var ls=$('langSel');if(ls)ls.value=cl;var wl=$('wz-lang');if(wl)wl.value=cl;
 // 脏标记：配置面板所有 input/select/change 事件
 var cfgPanel=$('p-config');if(cfgPanel){cfgPanel.addEventListener('input',function(e){if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')cfgDirty=true});cfgPanel.addEventListener('change',function(){cfgDirty=true})}
-// 恢复上次配置 tab
-var savedTab=sessionStorage.getItem('cfgTab');if(savedTab){var tabEl=document.querySelector('#p-config .si[data-tab="'+savedTab+'"]');if(tabEl)showCfg(savedTab,tabEl)}
 });
 // 页面离开提醒
 window.addEventListener('beforeunload',function(e){if(cfgDirty){e.preventDefault();e.returnValue=''}});
@@ -260,16 +264,16 @@ document.querySelectorAll('.pnl').forEach(function(p){p.classList.remove('active
 document.querySelectorAll('.side .si').forEach(function(s){s.classList.remove('active')});
 document.getElementById('p-'+n).classList.add('active');
 if(el)el.classList.add('active');
+refreshRegisters();
+if(n==='webhook')whLoad();
 if(n==='config'){
 var savedTab=sessionStorage.getItem('cfgTab');
-var tabName=savedTab||'system';
-var tabPanel=document.getElementById('p-cfg-'+tabName);if(tabPanel)tabPanel.classList.add('active');
-var tabs=document.querySelectorAll('#p-config .si');if(tabs.length){tabs.forEach(function(t){t.classList.remove('active')});var activeTab=document.querySelector('#p-config .si[data-tab="'+tabName+'"]');if(activeTab)activeTab.classList.add('active');else tabs[0].classList.add('active')}
-var bar=$('cfgSaveBar');if(bar)bar.style.display='';
-var note=$('cfgSaveNote');if(note)note.style.display='';
+var tabs=Array.from(document.querySelectorAll('#p-config .si'));
+var tab=tabs.find(function(t){return t.dataset.tab===savedTab})||tabs[0];
+showCfg(tab.dataset.tab,tab,true);
 }
 }
-function showCfg(n,el){
+function showCfg(n,el,restoring){
 document.querySelectorAll('#p-config .pnl').forEach(function(p){p.classList.remove('active')});
 document.querySelectorAll('#p-config .si').forEach(function(s){s.classList.remove('active')});
 document.getElementById('p-cfg-'+n).classList.add('active');
@@ -277,13 +281,13 @@ if(el)el.classList.add('active');
 var hide=n==='calibration'||n==='shipping'||n==='auth';
 var bar=$('cfgSaveBar');if(bar)bar.style.display=hide?'none':'';
 var note=$('cfgSaveNote');if(note)note.style.display=hide?'none':'';
-if(n==='calibration')loadCalibration();
+if(n==='calibration'&&(!restoring||!$('calContainer').childElementCount))loadCalibration();
 sessionStorage.setItem('cfgTab',n);
 }
 // === WebSocket ===
 function conn(){
 var proto=location.protocol==='https:'?'wss:':'ws:';
-ws=new WebSocket(proto+'//'+location.host+'/ws');
+ws=new WebSocket(proto+'//'+location.host+'/ws'+(window.WSTOKEN?'?token='+window.WSTOKEN:''));
 ws.onopen=function(){document.getElementById('wsSt').className='ws-st ok';document.getElementById('wsSt').textContent=L.connected;rc=0;var ct=document.querySelector('.ct');if(ct)ct.classList.remove('ws-expired');if(window._wsGetTimer)clearInterval(window._wsGetTimer);window._wsGetTimer=setInterval(function(){if(ws&&ws.readyState===1)ws.send('get')},3e3)};
 ws.onclose=function(){document.getElementById('wsSt').className='ws-st fail';document.getElementById('wsSt').textContent=L.disconnected;var ct=document.querySelector('.ct');if(ct)ct.classList.add('ws-expired');setTimeout(conn,Math.min(1e3*Math.pow(2,rc++),3e4))};
 ws.onmessage=function(e){upd(JSON.parse(e.data))};
@@ -308,7 +312,9 @@ $('battV').textContent=(b.voltage||0)+' mV';
 var ci=b.current||0;$('battI').textContent=ci+' mA';$('battI').className='vl'+(ci>0?' g':ci<0?' w':'');
 $('battT').textContent=(b.temperature||0).toFixed(1)+' °C';$('soh').textContent=(b.soh||0).toFixed(1)+' %';
 $('cycles').textContent=b.cycle_count||0;$('capR').textContent=(b.capacity_remaining||0)+' mAh';
-var cs=b.cell_voltages||[],bcs=b.cell_balancing_count||[],irs=b.cell_ir||[],cc=window.CELL_COUNT||5;$('cells').innerHTML=renderCells(cs,b.cell_voltage_max||0,b.cell_voltage_min||0,bcs,irs,cc);$('cells').style.gridTemplateColumns='repeat('+cc+',1fr)';
+var cs=b.cell_voltages||[],bcs=b.cell_balancing_count||[],irs=b.cell_ir||[],cc=window.CELL_COUNT||5;
+var cellHtml=renderCells(cs,b.cell_voltage_max||0,b.cell_voltage_min||0,bcs,irs,cc);
+$('cells').innerHTML=cellHtml;
 $('cellMM').textContent=(b.cell_voltage_max||0)+'/'+(b.cell_voltage_min||0)+' mV';
 $('cellD').textContent=((b.cell_voltage_max||0)-(b.cell_voltage_min||0))+' mV';
 // 更新均衡状态显示
@@ -322,7 +328,11 @@ $('pmBattV').textContent=(p.battery_voltage||0)+' mV';$('pmBattI').textContent=(
 $('chgSt').innerHTML=p.charger_enabled?badge('g',L.badgeCharging):badge('b',L.badgeNotCharging);
 $('pwrMd').innerHTML=badge('b',L.powerModes[d.power_mode]||L.powerUnknown);
 $('brdT').textContent=(s.board_temperature||0).toFixed(1)+' °C';$('envT').textContent=(s.environment_temperature||0).toFixed(1)+' °C';$('shtT').textContent=(s.board_temperature_sht||0).toFixed(1)+' °C';$('shtH').textContent=(s.board_humidity||0).toFixed(1)+' %';
+var mSt=$('miotSt');if(mSt){mSt.textContent=!s.miot_enabled?L.miotOff:(!s.miot_bound?L.miotUnbound:(s.miot_logged_in?L.miotBoundLogin:L.miotBound));}
+var mPB=$('miotPairBtn'),mUB=$('miotUnbindBtn');if(mPB&&mUB){var bd=!!s.miot_bound&&!!s.miot_enabled;mPB.style.display=bd?'none':'';mUB.style.display=bd?'':'none';}
+var mW=$('miotWin');if(mW){var wt=L.miotOff;if(s.miot_enabled){if(s.miot_bound&&s.miot_resident&&!s.miot_wmode)wt=L.miotWinSilent;else if(!s.miot_stack_up)wt=L.miotWinDown;else if(s.miot_wmode===3)wt=L.miotWinEvent;else if(s.miot_wmode===2)wt=L.miotWinTele;else wt=String(L.miotWinPair).replace('{0}',s.miot_wleft);}mW.textContent=wt;}
 // BMS panel
+$('socCalHint').hidden=b.cal_due!==true;
 var bsc=b.soc||0,bb=$('b_soc_bar');$('b_soc').textContent=bsc.toFixed(1)+' %';bb.style.width=bsc+'%';bb.textContent=bsc.toFixed(1)+'%';bb.style.background=bsc>20?'#52c41a':bsc>10?'#faad14':'#f5222d';
 $('b_soh').textContent=(b.soh||0).toFixed(1)+' %';$('b_v').textContent=(b.voltage||0)+' mV';
 var bci=b.current||0;$('b_i').textContent=bci+' mA';$('b_i').className='vl'+(bci>0?' g':bci<0?' w':'');
@@ -331,7 +341,7 @@ $('b_bal').innerHTML=b.balancing_active?badge('g',L.badgeBalancing):badge('b',L.
 // 更新BMS面板的总均衡次数
 $('b_bal_total').textContent=b.balancing_events_total||0;
 $('b_fault').textContent=b.fault_type||0;$('b_mode').textContent=b.bms_mode||0;
-var bcs2=b.cell_balancing_count||[];$('b_cells').innerHTML=renderCells(cs,b.cell_voltage_max||0,b.cell_voltage_min||0,bcs2,irs,cc);$('b_cells').style.gridTemplateColumns='repeat('+cc+',1fr)';
+$('b_cells').innerHTML=cellHtml;
 setStat('b_max',b.cell_voltage_max||0,' g');setStat('b_min',b.cell_voltage_min||0,' r');setStat('b_avg',b.cell_voltage_avg||0,' b');
 setStat('b_dlt',(b.cell_voltage_max||0)-(b.cell_voltage_min||0),' w');
 $('b_ir_cnt').textContent=(b.ir_sample_count||0)+L.jsIrCount;
@@ -353,15 +363,26 @@ $('updT').textContent=L.jsUpdating+new Date().toLocaleTimeString();
 // Tips
 var tips=d.tips||[];var tb=$('tipBar');
 if(tips.length>0){var th='';for(var ti=0;ti<tips.length;ti++){var t=tips[ti];th+='<div class="tip-item"><span class="tip-time">'+(t.msg||'')+'</span></div>'}tb.innerHTML='<div class="tip-list">'+th+'</div><button class="tip-close" onclick="clearTips()">&times;</button>';tb.classList.add('has-tips')}else{tb.innerHTML='';tb.classList.remove('has-tips')}
-// Regs
-var r2=p.bq24780s_registers||[],r7=b.bq76920_registers||[];
-var cv=p.chip_variant||0;$('regTitle').textContent=(cv===1?'BQ24800':'BQ24780S')+' '+L.wzRegTitle;
+powerRegisters=p.bq24780s_registers||[];
+bmsRegisters=b.bq76920_registers||[];
+chipVariant=p.chip_variant||0;
+$('regTitle').textContent=chipVariant===1?'BQ24800':'BQ24780S';
+refreshRegisters();
+}
+var powerRegisters,bmsRegisters,chipVariant;
+function refreshRegisters(){
+if(powerRegisters&&$('powerRegs').open&&$('p-power').classList.contains('active'))renderPowerRegisters(powerRegisters,chipVariant);
+if(bmsRegisters&&$('bmsRegs').open&&$('p-bms').classList.contains('active'))renderBmsRegisters(bmsRegisters);
+}
+function renderPowerRegisters(r2,cv){
 var a2=['0x12','0x3B','0x38','0x37','0x3C','0x3D','0x3A','0x14','0x15','0x39','0x3F'];
 var n2=['CHARGE_OPTION0','CHARGE_OPTION1','CHARGE_OPTION2','CHARGE_OPTION3','PROCHOT_OPTION0','PROCHOT_OPTION1','PROCHOT_STATUS','CHARGE_CURRENT','CHARGE_VOLTAGE','DISCHARGE_CURRENT','INPUT_CURRENT'];
 if(cv===1){a2.push('0x3E');n2.push('VSYS_MIN')}
 var rc2=cv===1?12:11;
 var h2='';for(var i=0;i<rc2;i++){var v=r2[i]||0;h2+='<div class="card"><div class="card-t" style="font-size:13px">'+a2[i]+' '+n2[i]+'</div><div style="color:#1677ff;font-weight:700;font-size:16px">0x'+v.toString(16).toUpperCase().padStart(4,'0')+'</div>'+pB2(i,v,cv)+'</div>'}
 $('r24').innerHTML=h2;
+}
+function renderBmsRegisters(r7){
 var a7=['0x00','0x01','0x04','0x05','0x06','0x07','0x08','0x09','0x0A','0x0B','0x50','0x51'];
 var n7=['SYS_STAT','CELLBAL1','SYS_CTRL1','SYS_CTRL2','PROTECT1','PROTECT2','PROTECT3','OV_TRIP','UV_TRIP','CC_CFG','GAIN_uV','OFFSET_mV'];
 var h7='';for(var i=0;i<12;i++){var v=r7[i]||0,bt='',hx='0x'+v.toString(16).toUpperCase().padStart(2,'0');for(var j=7;j>=0;j--)bt+=(v>>j&1);h7+='<div class="card"><div class="card-t" style="font-size:13px">'+a7[i]+' '+n7[i]+'</div><div style="color:#1677ff;font-weight:700;font-size:16px">'+hx+' <span style="color:#bbb;font-size:10px;font-family:monospace">'+bt+'</span></div>'+pB7(i,v,r7)+'</div>'}
@@ -437,17 +458,20 @@ bms:{chemistry:gVal('bchem'),cell_count:+gVal('bc'),nominal_capacity_mAh:+gVal('
 power:{max_charge_current:+gVal('pmc'),charge_voltage_limit:+gVal('pcv'),charge_soc_start:+gVal('pcs'),charge_soc_stop:+gVal('pcp'),max_discharge_current:+gVal('pmd'),discharge_soc_stop:+gVal('pds'),enable_hybrid_boost:gChk('phe'),vsys_min_mV:+gVal('pvsm'),over_current_threshold:+gVal('poc'),over_temp_threshold:+gVal('pot'),charge_temp_high_limit:+gVal('pth'),charge_temp_low_limit:+gVal('ptl'),charging_windows:cw,charging_window_count:cw.length}};
 
 function resetBtn(){if(btn){btn.disabled=false;btn.textContent=L.cfgSave||'保存配置'}}
-// WiFi 配置变更时后端应用新配置后立即重连，响应可能到不了：等响应但设 5s 兜底；
+// 网络热更新由后端在主循环延迟约 1.5s 应用，响应一般能收到；收不到只按"结果未确认"处理，不谎报成功；
 // 校验失败的 400 在应用配置前发出，一定能收到，错误信息不再丢失
 var wifiChg=isWifiCfgChg(),done=false;
-function finishNet(){if(done)return;done=true;cfgDirty=false;toast(L.jsSaveNetChange,'success');setTimeout(function(){location.href='/'},2e3)}
-var tmr=wifiChg?setTimeout(finishNet,5e3):null;
-fetch('/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json()}).then(function(r){
+var netNewIp=gVal('sip'),ipAddrChg=$('ipMode').value==='static'&&netNewIp!==iwCfg.staticIp;
+function netMsg(ok){return (ok?L.jsSaveNetOk:L.jsSaveNetPending)+(ipAddrChg?' '+L.jsSaveNetNewAddr+netNewIp:'')}
+function backHome(){if(ipAddrChg)return;var n=0,t=setInterval(function(){n++;fetch('/api/status').then(function(r){if(r.ok){clearInterval(t);location.href='/'}}).catch(function(){});if(n>8){clearInterval(t);location.href='/'}},2e3)}
+function netUnconfirmed(){if(done)return;done=true;resetBtn();cfgDirty=false;toast(netMsg(false),'info');backHome()}
+var tmr=wifiChg?setTimeout(netUnconfirmed,5e3):null;
+fetch('/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json().catch(function(){return{success:false,message:'HTTP '+r.status}}).then(function(j){if(!r.ok){j.success=false;if(!j.message)j.message='HTTP '+r.status}return j})}).then(function(r){
 if(tmr)clearTimeout(tmr);
 if(done)return;done=true;resetBtn();
-if(r.success){var msg=r.message||L.jsSaveSuccess;cfgDirty=false;if(r.restart_required){toast(msg+' '+L.jsRestarting,'success');setTimeout(function(){location.href='/'},3e3)}else if(wifiChg){toast(L.jsSaveNetChange,'success');setTimeout(function(){location.href='/'},2e3)}else{toast(msg,'success')}}
+if(r.success){var msg=r.message||L.jsSaveSuccess;cfgDirty=false;if(r.restart_required&&r.auto_restart){toast(msg+' '+L.jsRestarting,'success');setTimeout(function(){location.href='/'},3e3)}else if(r.restart_required){toast(msg+' '+(L.jsManualRestart||''),'success')}else if(wifiChg){toast(netMsg(true),'success');backHome()}else{toast(msg,'success')}}
 else{toast(L.jsSaveFailed+fmtSaveErr(r),'error')}
-}).catch(function(){if(tmr)clearTimeout(tmr);resetBtn();if(wifiChg){finishNet()}else{toast(L.jsNetworkErr,'error')}})
+}).catch(function(){if(tmr)clearTimeout(tmr);resetBtn();if(wifiChg){netUnconfirmed()}else{toast(L.jsNetworkErr,'error')}})
 }
 // === OTA: 固件上传 ===
 var sel=null,area=$('upArea');
@@ -550,10 +574,70 @@ x.send('')}
 // === ADC 校准系数 ===
 var calDescs=['输入电流检测','放电电流检测','系统功率监测','输入电压','电池电压','主板温度 (NTC)','环境温度 (NTC)'];
 var calPins=[{name:'BQ24780S_IADP',pin:1},{name:'BQ24780S_IDCHG',pin:2},{name:'BQ24780S_PMON',pin:9},{name:'INPUT_VOLTAGE',pin:4},{name:'BATTERY_VOLTAGE',pin:5},{name:'BOARD_TEMP',pin:7},{name:'ENVIRONMENT_TEMP',pin:8}];
-var calData=null;
-function loadCalibration(){$('calStatus').textContent='';fetch('/api/calibration').then(function(r){return r.json()}).then(function(d){if(d.success){calData=d.calibration;renderCalibration()}}).catch(function(){$('calStatus').textContent='加载失败'})}
+var calData=null,calBusy=false;
+function validCalibration(v){return Number.isInteger(v)&&v>=50&&v<=255}
+function calStatus(key,error){
+var status=$('calStatus');
+status.style.color=error?'#ba241e':'#305b43';
+status.dataset.i18n=key;
+status.textContent=L[key]||'';
+}
+function clearCalibration(){
+calData=null;
+$('calSave').disabled=true;
+$('calContainer').replaceChildren();
+$('calRetry').hidden=false;
+calStatus('jsLoadFailed',true);
+}
+async function loadCalibration(){
+if(calBusy)return;
+calBusy=true;
+calData=null;
+$('calSave').disabled=true;
+$('calRetry').hidden=true;
+$('calContainer').replaceChildren();
+calStatus('jsLoading');
+try{
+var r=await fetch('/api/calibration',{cache:'no-store'});
+if(!r.ok)return clearCalibration();
+var d=await r.json();
+if(!d||d.success!==true||!Array.isArray(d.calibration)||d.calibration.length!==calPins.length||!d.calibration.every(validCalibration))return clearCalibration();
+calData=d.calibration;
+renderCalibration();
+calStatus('');
+$('calSave').disabled=false;
+}catch(e){clearCalibration()}finally{calBusy=false}
+}
 function renderCalibration(){var c=$('calContainer');c.innerHTML='';calPins.forEach(function(p,i){var v=calData[i]||100;c.innerHTML+='<div style="border:1px solid #e8e8e8;border-radius:6px;padding:12px"><div style="font-weight:600;font-size:13px;margin-bottom:4px">'+calDescs[i]+'</div><div style="font-size:11px;color:#888;margin-bottom:8px">'+p.name+' (GPIO'+p.pin+')</div><div style="display:flex;align-items:center;gap:8px"><input type="range" min="50" max="255" value="'+v+'" id="cal_'+i+'" style="flex:1" oninput="document.getElementById(\'calv_'+i+'\').textContent=(this.value/100).toFixed(2)+\'x\'"><span id="calv_'+i+'" style="min-width:50px;font-weight:600;color:#1677ff">'+(v/100).toFixed(2)+'x</span></div></div>'})}
-function saveCalibration(){var vals=[];for(var i=0;i<calPins.length;i++){var v=+$('cal_'+i).value;if(v<50||v>255){toast(L.jsCalRange,'error');return}vals.push(v)}fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({calibration:vals})}).then(function(r){return r.json()}).then(function(d){if(d.success){$('calStatus').style.color='#52c41a';$('calStatus').textContent=L.jsCalSaved;toast(L.jsCalSaved,'success')}else{$('calStatus').style.color='#f5222d';$('calStatus').textContent=L.jsCalFailed+(d.message||'');toast(L.jsCalFailed+(d.message||''),'error')}}).catch(function(){$('calStatus').textContent=L.jsNetworkError})}
+function miotPair(){fetch('/api/miot/pair',{method:'POST'}).then(function(r){return r.json()}).then(function(d){if(d.success){toast(L.miotPairOk,'success')}else{toast(L.jsNetworkError,'error')}}).catch(function(){toast(L.jsNetworkError,'error')})}
+function miotUnbind(){fetch('/api/miot/unbind',{method:'POST'}).then(function(r){return r.json()}).then(function(d){if(d.success){toast(L.miotUnbindOk,'success')}else{toast(L.jsNetworkError,'error')}}).catch(function(){toast(L.jsNetworkError,'error')})}
+async function saveCalibration(){
+if(calBusy||!calData||$('calSave').disabled)return;
+var inputs=calPins.map(function(_,i){return $('cal_'+i)});
+if(inputs.some(function(input){return !input}))return clearCalibration();
+var vals=inputs.map(function(input){return input.valueAsNumber});
+if(!vals.every(validCalibration)){toast(L.jsCalRange,'error');return}
+calBusy=true;
+$('calSave').disabled=true;
+inputs.forEach(function(input){input.disabled=true});
+calStatus('jsSaving');
+try{
+var r=await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({calibration:vals})});
+var d=await r.json();
+if(!r.ok||!d||d.success!==true){
+calStatus('jsCalSaveFailed',true);
+toast(d&&d.message?L.jsCalFailed+d.message:L.jsCalSaveFailed,'error');
+return;
+}
+calData=vals;
+calStatus('jsCalSaved');
+toast(L.jsCalSaved,'success');
+}catch(e){calStatus('jsNetworkError',true)}finally{
+calBusy=false;
+inputs.forEach(function(input){input.disabled=false});
+$('calSave').disabled=false;
+}
+}
 
 if(window.CONFIG_MODE===1){document.addEventListener('DOMContentLoaded',function(){var m=document.querySelector('.main-wrap'),sd=document.querySelector('.side'),ct=document.querySelector('.ct'),w=$('wz-page'),f=document.querySelector('.foot'),t=document.querySelector('.topbar-info');if(sd)sd.style.display='none';if(ct)ct.style.display='none';if(m){m.style.display='block';m.style.overflow='auto'}if(w)w.style.display='block';if(f)f.style.display='none';if(t)t.style.display='none'})}
 
@@ -591,12 +675,23 @@ var dlUrl='/api/log-file?name='+encodeURIComponent(f.name);
 var baseName=f.name.split('/').pop();
 h+='<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 8px;border-bottom:1px solid #f0f0f0">';
 h+='<a href="'+dlUrl+'" download="'+baseName+'" style="color:#1677ff;text-decoration:none">'+f.name+'</a>';
-h+='<span style="color:#999;font-size:12px">'+sz+'</span>';
+h+='<span style="display:flex;align-items:center;gap:10px"><span style="color:#999;font-size:12px">'+sz+'</span><a href="javascript:void(0)" style="color:#f5222d;font-size:12px" onclick="delLogFile(\''+baseName+'\')">'+L.btnDel+'</a></span>';
 h+='</div>';
 }
 h+='</div>';
 $('logFileList').innerHTML=h;
 }).catch(function(){$('logFileList').innerHTML='<span style="color:#f5222d">'+L.jsLoadFailed+'</span>'});
+}
+
+function delLogFile(n){
+fetch('/api/log-delete?name='+encodeURIComponent(n),{method:'POST'}).then(function(r){return r.json()}).then(function(d){
+if(!d.success)alert(L.jsDelFailed);
+loadLogFiles();setTimeout(loadLogFiles,2000);
+}).catch(function(){alert(L.jsDelFailed)});
+}
+function clearLogFiles(){
+if(!confirm(L.jsConfirmClearLog))return;
+fetch('/api/log-clear',{method:'POST'}).then(function(r){return r.json()}).then(function(d){if(!d.success){alert(L.jsDelFailed);return;}loadLogFiles();setTimeout(loadLogFiles,2000);setTimeout(loadLogFiles,5000)}).catch(function(){alert(L.jsDelFailed)});
 }
 
 // =============================================================================
@@ -624,7 +719,7 @@ var WH_VARS=[
 {k:'{soh}',zh:'电池健康度 SOH (%)',en:'Battery health SOH (%)'}
 ];
 function whRenderVars(){
-var el=document.getElementById('whVars');if(!el)return;
+var el=$('whVars');if(!el||!el.parentElement.open)return;
 var lang=(window.CURLANG||'zh')==='en'?'en':'zh';
 var h='';
 for(var i=0;i<WH_VARS.length;i++){var v=WH_VARS[i];h+='<div class="wh-var" data-code="'+v.k+'" title="'+L.whCopyVarHint+'" onclick="whCopyVar(this)"><code>'+v.k+'</code><span>'+v[lang]+'</span></div>';}
@@ -696,18 +791,20 @@ whSetEpTitle(card,i,ep.name);
 card.querySelector('.wh-ep-en').checked=ep.enabled;
 card.querySelector('.wh-ep-name').value=ep.name||'';
 card.querySelector('.wh-ep-url').value=ep.url;
-var hadToken=ep.auth_token?true:false;
-card.dataset.hadToken=hadToken?'1':'0';
+// hadToken 语义：存在已保存 Token 或挂起清除标记时保持'1'，重绘后清空动作不丢失；
+// 输入框仅对哨兵值回显 ***，用户新输入的原始值原样保留，可穿越重绘到达保存请求
+var hasTokenVal=!!(ep.auth_token&&ep.auth_token.length>0);
+card.dataset.hadToken=(hasTokenVal||ep.clear_token===true)?'1':'0';
 var tokInput=card.querySelector('.wh-ep-token');
-tokInput.value=hadToken?'***':'';
+tokInput.value=(ep.auth_token==='***')?'***':(ep.auth_token||'');
 var tokHint=tokInput.parentElement.querySelector('.wh-saved-hint');
-if(tokHint)tokHint.style.display=hadToken?'':'none';
-var hadKey=ep.device_key?true:false;
-card.dataset.hadKey=hadKey?'1':'0';
+if(tokHint)tokHint.style.display=hasTokenVal?'':'none';
+var hasKeyVal=!!(ep.device_key&&ep.device_key.length>0);
+card.dataset.hadKey=(hasKeyVal||ep.clear_key===true)?'1':'0';
 var keyInput=card.querySelector('.wh-ep-key');
-keyInput.value=hadKey?'***':'';
+keyInput.value=(ep.device_key==='***')?'***':(ep.device_key||'');
 var keyHint=keyInput.parentElement.querySelector('.wh-saved-hint');
-if(keyHint)keyHint.style.display=hadKey?'':'none';
+if(keyHint)keyHint.style.display=hasKeyVal?'':'none';
 var vf=card.querySelector('.wh-ep-verify');
 if(vf)vf.checked=!!ep.verify_tls;
 var msel=card.querySelector('.wh-ep-method');
@@ -831,6 +928,7 @@ else{vf.style.display='none';sf.style.display='';ofield.querySelector('select').
 function whAddEndpoint(){
 if(!WH_DATA)return;
 if(WH_DATA.endpoints.length>=5){toast(L.whMaxEndpoints,'error');return;}
+whCollectAll();
 WH_DATA.endpoints.push({enabled:true,name:'',url:'',method:0,auth_token:'',device_key:'',auth_header:'',cooldown_ms:60000,message_template:'',verify_tls:true,trigger_count:0,triggers:[]});
 whRenderEndpoints();
 var c=$('wh_endpoints');c.lastElementChild.scrollIntoView({behavior:'smooth'});
@@ -842,6 +940,7 @@ function whDeleteEndpoint(btn){
 if(!confirm(L.whConfirmDelete))return;
 var card=btn.closest('.wh-endpoint');
 var idx=parseInt(card.dataset.index);
+whCollectAll();
 WH_DATA.endpoints.splice(idx,1);
 whRenderEndpoints();
 }
@@ -865,10 +964,24 @@ var container=trigDiv.parentElement;
 var trigIdx=Array.from(container.children).indexOf(trigDiv);
 var card=btn.closest('.wh-endpoint');
 var epIdx=parseInt(card.dataset.index);
-WH_DATA.endpoints[epIdx].triggers.splice(trigIdx,1);
-WH_DATA.endpoints[epIdx].trigger_count=WH_DATA.endpoints[epIdx].triggers.length;
-container.innerHTML='';
-WH_DATA.endpoints[epIdx].triggers.forEach(function(t,j){whRenderTrigger(container,t,j);});
+whCollectAll();
+var ep=WH_DATA.endpoints[epIdx];
+ep.triggers.splice(trigIdx,1);
+ep.trigger_count=ep.triggers.length;
+whRenderEndpoints();
+}
+
+// 把当前 DOM 编辑收集回 WH_DATA（保留统计字段），防止添加/删除触发重绘时丢失未保存的编辑
+function whCollectAll(){
+if(!WH_DATA||!WH_DATA.endpoints)return;
+var out=[];
+$('wh_endpoints').querySelectorAll('.wh-endpoint').forEach(function(card,i){
+var ep=whCollectEndpoint(card);
+var old=WH_DATA.endpoints[i]||{};
+['total_sent','total_failed','total_resolved','last_success'].forEach(function(k){if(old[k]!==undefined)ep[k]=old[k];});
+out.push(ep);
+});
+WH_DATA.endpoints=out;
 }
 
 function whCollectEndpoint(card){
@@ -903,16 +1016,23 @@ var idx=parseInt(card.dataset.index);
 var status=card.querySelector('.wh-ep-status');
 status.textContent=L.whTesting;status.style.color='#FF9500';
 fetch('/api/webhook/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({endpoint_index:idx})}).then(function(r){return r.json()}).then(function(d){
-if(d.success){status.textContent=L.whTestOk+' HTTP '+(d.http_code||'');status.style.color='#34C759';}
-else{status.textContent=L.whTestFail+(d.message||('HTTP '+(d.http_code||'?')));status.style.color='#FF3B30';}
+if(d.success){whPollTestResult(idx,status,0);}
+else{status.textContent=L.whTestFail+(d.message||'');status.style.color='#FF3B30';}
 }).catch(function(e){status.textContent=L.whTestFail+e.message;status.style.color='#FF3B30';});
 }
 
-function whToggleGlobal(){}
+function whPollTestResult(idx,status,tries){
+if(tries>150){status.textContent=L.whTestQueued;status.style.color='#FF9500';return;}
+setTimeout(function(){
+fetch('/api/webhook/test-result?endpoint_index='+idx).then(function(r){return r.json()}).then(function(d){
+if(!d.found||d.in_progress){whPollTestResult(idx,status,tries+1);return;}
+if(d.success){status.textContent=L.whTestOk+' HTTP '+(d.http_code||'');status.style.color='#34C759';}
+else{status.textContent=L.whTestFail+(d.message||('HTTP '+(d.http_code||'?')));status.style.color='#FF3B30';}
+}).catch(function(){whPollTestResult(idx,status,tries+1);});
+},2000);
+}
 
-// 拦截 show 函数，webhook 面板切换时自动加载
-var _origShow=window.show;
-window.show=function(n,el){_origShow(n,el);if(n==='webhook')whLoad();};
+function whToggleGlobal(){}
 
 conn();
 )rawliteral";

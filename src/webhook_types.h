@@ -82,6 +82,8 @@ typedef enum : uint8_t {
 #define WH_DEFAULT_COOLDOWN     60000   // 默认冷却 60 秒
 #define WH_HTTP_TIMEOUT         10000   // HTTP 超时 10 秒
 #define WH_MAX_RETRIES          3       // 最大重试次数
+#define WH_RESEND_BACKOFF_MS    5000
+#define WH_JSON_DOC_SIZE        8192    // Web API 与 SPIFFS 配置 JSON 文档统一容量
 
 // 迟滞常量 (防止阈值附近抖动)
 #define WH_HYSTERESIS_TEMP      2.0f    // 温度 2°C
@@ -164,11 +166,12 @@ typedef struct {
     uint8_t trigger_index;                      // 触发器索引 (0-2)
     uint8_t action;                             // 0=trigger, 1=resolve, 2=test
     uint8_t alert_level;                        // WebhookAlertLevel_t
+    uint32_t generation;
     uint32_t timestamp;                         // millis()
     char dedup_key[WH_KEY_MAX_LEN];             // 40
     char title[WH_TITLE_MAX_LEN];               // 48
     char message[WH_DESC_MAX_LEN];              // 64
-} WebhookQueueItem_t;                           // ~168 bytes
+} WebhookQueueItem_t;                           // ~164 bytes
 
 // =============================================================================
 // 遥测快照 (运行时，供后台任务模板变量替换，不存储到 NVS)
@@ -190,6 +193,6 @@ typedef struct {
     uint32_t total_failed;                      // 总失败次数
     uint32_t total_resolved;                    // 总解除次数
     uint32_t last_sent_ms;                      // 上次发送完成时间
-    uint32_t last_trigger_ms;                   // 上次触发入队时间 (冷却判定)
+    uint32_t last_trigger_ms;                   // 上次触发入队时间 (运行时记录，当前未在 API 输出)
     bool last_success;                          // 上次是否成功
 } WebhookEndpointStats_t;

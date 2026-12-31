@@ -208,6 +208,18 @@ static const char s_en_166[] PROGMEM = "Short-circuit";
 static const char s_en_167[] PROGMEM = "Charge timeout";
 static const char s_en_168[] PROGMEM = "I2C communication error";
 
+// Config: /save API responses
+static const char s_en_169[] PROGMEM = "Configuration saved successfully.";
+static const char s_en_170[] PROGMEM = "Battery chemistry changed. Battery data reset.";
+static const char s_en_171[] PROGMEM = "Configuration saved and applied successfully";
+
+// Webhook: test (async)
+static const char s_en_172[] PROGMEM = "Test message queued, waiting for result";
+static const char s_en_173[] PROGMEM = "Test queue is full, please retry later";
+
+// Webhook: config validation (appended)
+static const char s_en_174[] PROGMEM = "Endpoint %u URL missing http(s):// prefix";
+
 // Pointer array (ordered by StrId)
 const char* const I18n::strings_en_[] = {
     s_en_0,  s_en_1,  s_en_2,  s_en_3,  s_en_4,  s_en_5,  s_en_6,  s_en_7,
@@ -232,6 +244,8 @@ const char* const I18n::strings_en_[] = {
     s_en_150, s_en_151, s_en_152, s_en_153, s_en_154, s_en_155, s_en_156, s_en_157,
     s_en_158, s_en_159, s_en_160, s_en_161, s_en_162, s_en_163, s_en_164, s_en_165,
     s_en_166, s_en_167, s_en_168,
+    s_en_169, s_en_170, s_en_171,
+    s_en_172, s_en_173, s_en_174,
 };
 
 #endif
