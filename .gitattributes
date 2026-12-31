@@ -1,0 +1,6 @@
+# 源码与嵌入资源统一 LF：ui/ 三个文件按字节嵌入固件，行尾必须稳定
+* text=auto eol=lf
+*.bin binary
+*.png binary
+*.ico binary
+*.gz binary

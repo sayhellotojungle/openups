@@ -1,0 +1,10 @@
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/temp/
+__pycache__/
+/ui/node_modules/
+/ui/test-results/
+.cache/
+/release/

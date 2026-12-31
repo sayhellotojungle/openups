@@ -1,0 +1,10 @@
+{
+  "name": "openups-ui",
+  "private": true,
+  "scripts": {
+    "test": "node --test test.cjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.51.0"
+  }
+}
